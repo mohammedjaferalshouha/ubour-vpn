@@ -3,7 +3,7 @@
 <img src="assets/images/app_icon.png" width="128" height="128" alt="Ubour Logo" />
 
 # Ubour (عبور)
-### Next-Generation Anti-Censorship & Local AdBlock Suite for Windows & Android
+### Next-Generation Anti-Censorship & Local AdBlock Suite for Android & Windows
 
 [![Latest Release](https://img.shields.io/github/v/release/mohammedjaferalshouha/ubour-vpn?color=10B981&label=Release&logo=github)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
@@ -19,11 +19,11 @@
 
 <br/>
 
-### ⚡ One-Click Direct Downloads (v1.6.12 — تحميل مباشر بنقرة واحدة)
+### ⚡ One-Click Direct Downloads (v1.6.15 — تحميل مباشر بنقرة واحدة)
 
-[![Download Android APK v1.6.12](https://img.shields.io/badge/Download_v1.6.12-Android%20APK%20(Universal)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk)
-[![Download Windows x64 v1.6.12](https://img.shields.io/badge/Download_v1.6.12-Windows%20x64%20(64--bit)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip)
-[![Download Windows x86 v1.6.12](https://img.shields.io/badge/Download_v1.6.12-Windows%20x86%20(32--bit)-5C2D91?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip)
+[![Download Android APK v1.6.15](https://img.shields.io/badge/Download_v1.6.15-Android%20APK%20(Universal)-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk)
+[![Download Windows x64 v1.6.15](https://img.shields.io/badge/Download_v1.6.15-Windows%20x64%20(64--bit)-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip)
+[![Download Windows x86 v1.6.15](https://img.shields.io/badge/Download_v1.6.15-Windows%20x86%20(32--bit)-5C2D91?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip)
 [![Interactive Knowledge Graph](https://img.shields.io/badge/Interactive%20Graph-Explore%20Architecture-8A2BE2?style=for-the-badge&logo=diagram-next&logoColor=white)](https://mohammedjaferalshouha.github.io/ubour-vpn/)
 [![All Releases & Archive](https://img.shields.io/badge/All%20Releases-Previous%20Versions%20Archive-orange?style=for-the-badge&logo=github&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases)
 
@@ -31,16 +31,17 @@
 
 ---
 
-## 📖 Overview
+## 📖 Overview & How Ubour Works
 
-**Ubour (عبور)** is a high-performance, open-source censorship circumvention and network privacy suite engineered for **Android** and **Windows PC**. 
+**Ubour (عبور)** is an open-source, high-performance censorship circumvention, local ad-blocking, and encrypted tunneling suite built for **Android** and **Windows PC**.
 
-Unlike conventional VPN services that route all your internet traffic through external third-party proxy servers (introducing latency, bandwidth caps, and privacy risks), **Ubour** operates **directly on your device**:
-- **Censorship Circumvention**: Manipulates and segments TCP/TLS packets and HTTP headers at the socket/kernel level to evade Deep Packet Inspection (DPI) censorship systems deployed by Internet Service Providers (ISPs).
-- **Built-in Local Ad & Tracker Blocker**: Integrates over 180,000+ full rule lists from **uBlock Origin** and **AdGuard**, filtering unwanted advertisements and telemetry locally before they leave your device.
-- **Independent DNS & Privacy**: Pure direct connection with neutral DNS resolvers (Google DNS 8.8.8.8, Quad9 9.9.9.9, AdGuard DNS 94.140.14.14) without forcing intermediary proxies.
-- **Isolated Cloudflare WARP & VLESS Reality Support**: Optional dedicated tunnels for specialized censorship environments when explicitly chosen.
-- **Native Full Speeds**: Zero server overhead ensures 100% of your native ISP bandwidth and minimal latency.
+Instead of forcing all your traffic through slow, third-party VPN servers by default, **Ubour** runs directly on your device with flexible modes tailored to your network:
+
+- **Local DPI Circumvention**: Segments TCP/TLS packets and modifies handshake patterns at the local socket/kernel level to bypass Deep Packet Inspection (DPI) censorship without intermediary servers or speed loss.
+- **Built-in Local Ad & Tracker Shield**: Integrates 180,000+ blocking rules compiled from **uBlock Origin** and **AdGuard**, filtering ads and trackers locally at the DNS layer before connections leave your device.
+- **Smart Cloudflare WARP & VLESS Reality Tunnels**: When a full encrypted tunnel is needed, Ubour provides strict fail-closed **Cloudflare WARP** (with automated fastest-path selection, live server location/latency detection, and MASQUE/WireGuard support on Windows) as well as custom **VLESS Reality** endpoints powered by **Sing-box**.
+- **Independent DNS & Adaptive IPv6**: Uses neutral standard DNS resolvers (Google DNS, Quad9, AdGuard DNS, Cloudflare DNS) with automatic UDP retry/TCP fallback and intelligent IPv6 handling so IPv4-only networks never stall on dead IPv6 routes.
+- **Native Full Speeds**: Direct bypass and local filtering keep 100% of your native ISP bandwidth with minimal latency.
 
 ---
 
@@ -65,55 +66,74 @@ Unlike conventional VPN services that route all your internet traffic through ex
 
 ---
 
-## 🌟 Key Features
+## 🌟 Detailed Features
 
 <a id="android-app"></a>
 ### 📱 Android Application (`apk+ublock`)
-* **Integrated Native ByeDPI Engine**: Real-time TCP segmentation, SNI fragmentation, and fake packet injection.
-* **Local Ad & Tracker Shield**: Over 180,000+ active blocking rules compiled from uBlock Origin and AdGuard.
+
+* **4 Operation Modes**:
+  1. *Direct DPI Bypass (100% Speed)*: Pure direct connection using the native **ByeDPI** engine (TCP segmentation, SNI fragmentation, and fake packet injection) without proxy overhead.
+  2. *Direct Bypass + AdBlock*: Combines native DPI bypass with the local DNS Ad & Tracker Shield.
+  3. *AdBlock Only*: Lightweight battery-saving mode that filters ads and trackers locally without altering packet routing.
+  4. *Cloudflare WARP + AdBlock*: Full encrypted Cloudflare WARP tunnel paired with local ad blocking and **strict fail-closed protection** (stops cleanly if WARP or a manually pinned endpoint fails, never silently falling back to an unprotected mode).
+* **⚡ One-Tap Fastest WARP Connect & Smart Endpoint Scanner**:
+  * Dedicated **Connect / Switch to Fastest Endpoint** action that probes diverse WARP endpoints and automatically switches to a faster endpoint when available.
+  * Full interactive endpoint scanner with background scanning, single-endpoint testing, per-endpoint download speed measurement, cached scan results sorted by speed/latency, and live Cloudflare server location detection (country/city via trace).
+  * Displays the active endpoint badge, server location, and live latency directly on the main status view, with per-network endpoint memory across Wi-Fi, Cellular, and Ethernet.
+  * Instant **WARP Disconnect Alert Notification** with a one-tap **Reconnect** button if the tunnel drops.
+* **Resilient Local AdBlock DNS & Adaptive IPv6**:
+  * Over 180,000+ active blocking rules from uBlock Origin and AdGuard.
+  * Enhanced `DnsFilterServer` featuring UDP retry, automatic TCP DNS fallback, and smart `AAAA` (IPv6) query handling when the physical network lacks usable global IPv6.
+  * Automatic global unicast IPv6 and default IPv6 route detection (`VpnIpv6Helper`) that dynamically configures TUN IPv6 routing to avoid blackholed connections.
+* **Background Stability & Battery Optimization Prompt**:
+  * Wake/power-lock management and screen/network state monitoring to keep tunnels alive cleanly when the screen turns off.
+  * Smart battery exemption prompt (`BatteryPromptReceiver`) with **Approve**, **Ignore**, and **Don't Show Again** controls plus a live status indicator.
 * **Split Tunneling with Tabs & Live Search**:
-  * Easily exclude sensitive applications (e.g., Banking apps, government portals like Sanad) to connect directly.
-  * Dedicated tabs: **All Apps** and **Excluded Only** with instantaneous real-time search.
-* **Battery Optimization Intelligence**: Automated detection and status indicator for background process stability.
-* **Independent DNS Engine**: Fully decoupled DNS resolution defaulting to standard Google DNS (8.8.8.8 / 8.8.4.4), Quad9 (9.9.9.9 / 149.112.112.112), and AdGuard DNS.
-* **4 Flexible Operation Modes**:
-  1. *Direct DPI Bypass (100% Speed)*: Pure direct connection without proxy overhead.
-  2. *Direct Bypass + AdBlock*: Full DPI evasion + local ad & tracker filtering.
-  3. *AdBlock Only*: Ultra-light battery saver mode for pure local ad blocking.
-  4. *Cloudflare WARP + AdBlock*: Full encrypted tunnel via Cloudflare WARP.
-* **Custom VLESS Reality Support**: Built-in Sing-box core supporting direct VLESS Reality custom endpoints.
-* **Smart & Manual WARP Endpoint Manager**: Interactive full WARP endpoint scanner with per-endpoint download speed testing, automatic failover/recovery on drop, and network-aware endpoint memory (Wi-Fi / Cellular / Ethernet).
-* **Strict Fail-Closed WARP Protection**: Stops cleanly if WARP or a manually selected endpoint fails without silently falling back to an unintended mode.
-* **Upstream Updates Center**: Live checking and one-click rules update against official upstream repositories.
-* **Cryptographically Signed**: Official production keystore with Android V2/V3 signature schemes for seamless OTA updates.
-* **Modern Material 3 Interface**: Elegant Dark/Light mode with comprehensive Arabic (RTL) & English localization.
-* **Verified Android Testing**: 37 passing Android unit tests across automated CI/CD.
+  * Exclude sensitive apps (such as banking apps or government portals like Sanad) so they connect directly outside the VPN.
+  * Dedicated **All Apps** and **Excluded Only** tabs with instant search across Arabic names, English names, and package IDs.
+* **Custom VLESS Reality & Independent DNS**:
+  * Built-in **Sing-box** core (`1.14.6`) supporting custom `vless://` Reality links.
+  * Switchable neutral DNS resolvers: Google DNS (`8.8.8.8`), Quad9 (`9.9.9.9`), AdGuard DNS (`94.140.14.14`), and Cloudflare DNS (`1.1.1.1`).
+* **Upstream Updates Center & Modern Material 3 UI**:
+  * Live version checks against official upstream releases (`sing-box`, `ByeDPI`, and Ubour releases) and one-click filter rule updates.
+  * Material 3 interface with dedicated Light and Dark (`values-night`) themes, Arabic (RTL) & English localization, and clean BiDi formatting for endpoints and URLs.
+* **Official Production Signing & Automated Verification**:
+  * Signed via GitHub Actions encrypted secrets using the official release keystore (V1/V2/V3/V4 schemes) for seamless upgrades over previous official releases.
+  * Verified by 45 passing Android unit tests and Android Lint across automated CI/CD.
 
 <a id="windows-app"></a>
 ### 💻 Windows PC Application (`windows/src/Ubour`)
-* **Multi-Mode Operation Suite**:
-  1. *Bypass Only (GoodbyeDPI)*: Direct kernel-level DPI evasion via WinDivert with zero latency and native speeds.
-  2. *Bypass + AdBlock*: Full DPI bypass combined with local DNS ad and telemetry filtering.
-  3. *AdBlock Only*: Ultra-low footprint local DNS ad blocking without packet manipulation.
-  4. *Cloudflare WARP*: Encrypted tunnel with multi-protocol selector: `Auto (Official)` (MASQUE → WireGuard), `MASQUE (443)` via bundled `usque` v4.2.1 (HTTP/3 QUIC & HTTP/2 TCP+TLS), and `WireGuard` via Wintun & Sing-box.
-* **⚡ Real Handshake & Speed WARP Scanner**: Built-in scanner performing real WireGuard handshakes and speed checks across Cloudflare WARP endpoints and ports (`2408`, `4500`, `1701`, etc.), plus `MASQUE (443)` availability probing.
-* **AdBlock Over MASQUE & Watchdog Safety**: Local AdBlock DNS forwarding over SOCKS5 in MASQUE mode, with unified Watchdog cleanup covering `sing-box`, `usque`, and `WinDivert`.
-* **Custom Endpoint & Port Selector**: Configure custom Cloudflare clean IPs and ports (`WarpEndpointHost`, `WarpEndpointPort`) directly from the GUI.
-* **Sub-Mode Toggles**: Choose between *With AdBlock* (dual protection) or *Tunnel Only* (maximum throughput).
-* **Local Custom Configuration**: Supports loading custom `singbox_warp.json` configurations directly from the application folder.
-* **Dual Architecture Standalone**: Native x64 and x86 standalone binaries without requiring external runtimes.
-* **Built-in Auto Updater**: Automatic verification against the latest GitHub releases.
-* **Rigorous Verification**: 104 passing unit tests across automated CI/CD.
+
+* **4 Operation Modes**:
+  1. *Bypass Only (GoodbyeDPI)*: Direct kernel-level DPI evasion via **WinDivert** with selectable DPI strength levels (`Stable`, `Medium`, `Aggressive`) and native ISP speeds.
+  2. *Bypass + AdBlock*: Combines GoodbyeDPI circumvention with local DNS ad and tracker filtering.
+  3. *AdBlock Only*: Low-overhead local DNS filtering without packet manipulation.
+  4. *Cloudflare WARP*: Multi-protocol encrypted tunnel with selectable transport modes: `Auto (Official)` (MASQUE → WireGuard), `MASQUE (443)` via bundled `usque` v4.2.1 (HTTP/3 QUIC & HTTP/2 TCP+TLS), and `WireGuard` via Wintun & Sing-box.
+* **⚡ Smart Fastest Path Selector & Safe Live Switching (`WarpFastestSelector`)**:
+  * Dedicated **Connect Fastest** / **Switch to Fastest** button that evaluates both **MASQUE** (HTTP/3 & HTTP/2) and **WireGuard** candidates using a combined latency and throughput quality score.
+  * Automatically compares the current active tunnel against faster alternatives and safely restores the previous working connection if switching fails.
+* **Real Handshake, MASQUE & Speed WARP Scanner**:
+  * Performs real WireGuard handshake probing, MASQUE transport verification, and download speed/location measurements across Cloudflare WARP endpoints and ports (`2408`, `4500`, `1701`, etc.).
+* **AdBlock Over MASQUE & Unified Watchdog Safety**:
+  * Routes local AdBlock DNS queries cleanly over SOCKS5 in MASQUE mode.
+  * Unified Watchdog cleanup covers `sing-box`, `usque`, and `WinDivert` to leave system networking clean on exit or crash recovery.
+* **Custom Endpoints, Sub-Modes & Local Config**:
+  * Configure custom Cloudflare WARP host and port (`WarpEndpointHost`, `WarpEndpointPort`) directly from the UI, switch between *With AdBlock* and *Tunnel Only*, or load a custom local `singbox_warp.json`.
+* **Standalone Portable Releases & Auto Updater**:
+  * Self-contained portable packages for both `x64` (64-bit) and `x86` (32-bit) Windows with no external runtime installation required.
+  * Built-in release updater checking the latest official GitHub release.
+* **Rigorous Automated Testing**:
+  * Verified by 124 passing Windows unit tests (plus 3 live-network legacy tests skipped offline) across automated CI/CD.
 
 ---
 
-## 📦 Direct Downloads & Packages Table (v1.6.12)
+## 📦 Direct Downloads & Packages Table (v1.6.15)
 
 | Platform | Direct Download Link | Architecture | Type | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android APK (v1.6.12)** | [📥 **Download Universal APK**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` | Universal Signed Release APK | Verified ✓ |
-| **Windows x64 (v1.6.12)** | [📥 **Download Windows x64**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip) | `x64` (64-bit) | Standalone Executable (Win 10/11) | Verified ✓ |
-| **Windows x86 (v1.6.12)** | [📥 **Download Windows x86**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip) | `x86` (32-bit) | Standalone Executable (Win 7/8/10/11) | Verified ✓ |
+| **Android APK (v1.6.15)** | [📥 **Download Universal APK**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` | Universal Signed Release APK | Verified ✓ |
+| **Windows x64 (v1.6.15)** | [📥 **Download Windows x64**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip) | `x64` (64-bit) | Standalone Portable (Win 10/11) | Verified ✓ |
+| **Windows x86 (v1.6.15)** | [📥 **Download Windows x86**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip) | `x86` (32-bit) | Standalone Portable (Win 7/8/10/11) | Verified ✓ |
 | **All Releases** | [📚 **View Full Release Archive**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases) | All Platforms | Full Release Changelog & Assets | Complete |
 
 ---
@@ -129,19 +149,21 @@ cd ubour-vpn/apk+ublock
 # Run unit tests and lint checks
 ./gradlew test lint
 
-# Build signed release APK
+# Build release APK
 ./gradlew assembleRelease
 ```
-The output APK is located at: `app/build/outputs/apk/release/app-release.apk`
+The output APK is generated at: `app/build/outputs/apk/release/app-release.apk`
+
+> **Release Signing Note:** Production signing keys (`*.jks`, `keystore.properties`) are strictly ignored by `.gitignore` and never committed to the repository. Official releases are signed automatically inside GitHub Actions using encrypted repository secrets so every release preserves the exact same cryptographic signature without exposing private key material.
 
 ### Windows PC App
 ```bash
 cd ubour-vpn/windows/src
 
-# Run all 104 passing Windows unit tests
+# Run all Windows unit tests
 dotnet test Ubour.Tests/Ubour.Tests.csproj -c Release
 
-# Publish Windows applications (Self-Contained Portable)
+# Publish self-contained portable packages
 dotnet publish Ubour/Ubour.csproj -c Release -r win-x64 --self-contained true
 dotnet publish Ubour/Ubour.csproj -c Release -r win-x86 --self-contained true
 ```
@@ -149,24 +171,24 @@ dotnet publish Ubour/Ubour.csproj -c Release -r win-x86 --self-contained true
 ---
 
 <a id="privacy-security"></a>
-## 🔒 Privacy & Security
+## 🔒 Privacy, Security & Signing Integrity
 
-- **Zero Logging**: Ubour does not log, collect, or transmit any user browsing activity, IP addresses, or DNS queries.
-- **Client-Side Processing**: All packet manipulation and ad blocking occur 100% locally on your device.
-- **Automated Security Scanning**: Continuous secret leak scanning via `gitleaks` and automated dependency vulnerability audits via Dependabot.
-- **CodeQL Advanced Analysis**: Strict static code analysis enabled across C#, Java, Kotlin, and GitHub Actions.
-- **Security Policy**: Responsible vulnerability disclosure guidelines detailed in [`SECURITY.md`](SECURITY.md).
+- **Zero Logging**: Ubour does not log, collect, or transmit any user browsing history, IP addresses, or DNS queries.
+- **Client-Side Processing**: All packet manipulation and ad filtering happen 100% locally on your device.
+- **Protected Release Signing**: The Android release keystore and credentials are excluded from Git via `.gitignore` and injected exclusively at build time through encrypted GitHub Actions secrets.
+- **Automated Secret & Security Scanning**: Every push runs `gitleaks` secret leak detection, **CodeQL** static analysis (C#, Java, Kotlin, GitHub Actions), and **Dependabot** dependency monitoring.
+- **Security Policy**: Responsible vulnerability disclosure guidelines are documented in [`SECURITY.md`](SECURITY.md).
 
 ---
 
 ## 🤝 Credits & Acknowledgments
 
-Ubour is built upon outstanding open-source projects:
+Ubour builds upon outstanding open-source projects:
 - **[GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI)** by ValdikSS — Windows DPI circumvention utility.
 - **[WinDivert](https://github.com/basil00/Divert)** by basil00 — User-mode packet capture and diversion library for Windows.
 - **[Wintun](https://www.wintun.net/)** by WireGuard LLC — High-performance TUN driver for Windows.
-- **[ByeDPI](https://github.com/hiddify/ByeDPI)** & **[ByeDPIAndroid](https://github.com/dovecoteescapee/ByeDPIAndroid)** by dovecoteescapee & hufrea — Android native ByeDPI engine.
-- **[Sing-box](https://github.com/SagerNet/sing-box)** — Universal proxy platform for WARP & VLESS.
+- **[ByeDPI](https://github.com/hiddify/ByeDPI)** & **[ByeDPIAndroid](https://github.com/dovecoteescapee/ByeDPIAndroid)** by dovecoteescapee & hufrea — Native Android ByeDPI engine.
+- **[Sing-box](https://github.com/SagerNet/sing-box)** — Universal proxy platform powering WARP & VLESS Reality.
 - **[usque](https://github.com/Diniboy1123/usque)** — Open-source Cloudflare WARP MASQUE engine (MIT License, see [`LICENSE-usque.txt`](LICENSE-usque.txt)).
 - **[uBlock Origin](https://github.com/gorhill/uBlock)** by Raymond Hill (gorhill) — Open-source content blocking rules.
 - **[AdGuard Filters](https://github.com/AdguardTeam/AdguardFilters)** — Comprehensive ad and tracking protection rulesets.
