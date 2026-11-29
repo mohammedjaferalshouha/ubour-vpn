@@ -4,9 +4,17 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import com.ubour.vpn.core.SingboxManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -16,6 +24,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -177,6 +186,24 @@ enum class EndpointCheckState {
     FAILED
 }
 
+data class WarpLocationInfo(
+    val coloCode: String,
+    val countryCode: String,
+    val cityAr: String,
+    val countryAr: String
+) {
+    fun formatDisplayArabic(): String {
+        return when {
+            cityAr.isNotBlank() && countryAr.isNotBlank() -> {
+                if (cityAr == countryAr) cityAr else "$cityAr، $countryAr"
+            }
+            countryAr.isNotBlank() -> countryAr
+            cityAr.isNotBlank() -> cityAr
+            else -> "خادم كلاود فلير"
+        }
+    }
+}
+
 data class WarpEndpointStatus(
     val host: String,
     val port: Int,
@@ -184,7 +211,10 @@ data class WarpEndpointStatus(
     var checkState: EndpointCheckState = EndpointCheckState.UNTESTED,
     var latencyMs: Long = -1L,
     var speedMbps: Double? = null,
-    var isSpeedTesting: Boolean = false
+    var locationArabic: String? = null,
+    var coloCode: String? = null,
+    var isSpeedTesting: Boolean = false,
+    var isSingleTesting: Boolean = false
 ) {
     val key: String get() = "$host:$port"
 }
@@ -194,7 +224,19 @@ data class WarpProbeResult(
     val port: Int,
     val working: Boolean,
     val latencyMs: Long = -1L,
-    val speedMbps: Double? = null
+    val speedMbps: Double? = null,
+    val locationArabic: String? = null,
+    val coloCode: String? = null
+)
+
+data class WarpScanState(
+    val items: List<WarpEndpointStatus> = emptyList(),
+    val isFullScanRunning: Boolean = false,
+    val scannedCount: Int = 0,
+    val totalCount: Int = 0,
+    val workingCount: Int = 0,
+    val lastScanTimestampMs: Long = 0L,
+    val version: Long = 0L
 )
 
 object WarpManager {
@@ -211,16 +253,770 @@ object WarpManager {
     private const val KEY_SELECTION_MODE = "warp_selection_mode"
     private const val KEY_MANUAL_HOST = "warp_manual_host"
     private const val KEY_MANUAL_PORT = "warp_manual_port"
+    private const val KEY_CACHED_SCAN_JSON = "warp_cached_scan_json"
+    private const val KEY_LAST_SCAN_TIME = "warp_last_scan_time_ms"
 
     private val probeMutex = Mutex()
     private val interactiveProbeActive = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val scannerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val stateLock = Any()
+    private val managedEndpoints = mutableListOf<WarpEndpointStatus>()
+    private var endpointsLoadedFromPrefs = false
+    private var stateVersionCounter = 0L
+    private var fullScanJob: Job? = null
+    private var singleTestJob: Job? = null
+    private val singleTestQueue = ArrayDeque<SingleEndpointTask>()
+    @Volatile
+    private var activeSpeedHttpCall: okhttp3.Call? = null
+    @Volatile
+    private var cancelProbeRequested = false
+
+    private enum class SingleTaskType {
+        PING,
+        SPEED
+    }
+
+    private data class SingleEndpointTask(
+        val host: String,
+        val port: Int,
+        val type: SingleTaskType
+    ) {
+        val key: String get() = "$host:$port"
+    }
+
+    private val _scanState = MutableStateFlow(WarpScanState())
+    val scanState: StateFlow<WarpScanState> = _scanState.asStateFlow()
+
     private val probeBaseClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
         .build()
 
+    private val COLO_LOCATIONS: Map<String, Pair<String, String>> = mapOf(
+        "AMM" to ("عمّان" to "الأردن"),
+        "DXB" to ("دبي" to "الإمارات"),
+        "AUH" to ("أبوظبي" to "الإمارات"),
+        "RUH" to ("الرياض" to "السعودية"),
+        "JED" to ("جدة" to "السعودية"),
+        "DMM" to ("الدمام" to "السعودية"),
+        "DOH" to ("الدوحة" to "قطر"),
+        "KWI" to ("الكويت" to "الكويت"),
+        "BAH" to ("المنامة" to "البحرين"),
+        "MCT" to ("مسقط" to "عُمان"),
+        "CAI" to ("القاهرة" to "مصر"),
+        "HBE" to ("الإسكندرية" to "مصر"),
+        "BGW" to ("بغداد" to "العراق"),
+        "BSR" to ("البصرة" to "العراق"),
+        "EBL" to ("أربيل" to "العراق"),
+        "NJF" to ("النجف" to "العراق"),
+        "ISU" to ("السليمانية" to "العراق"),
+        "BEY" to ("بيروت" to "لبنان"),
+        "ZDM" to ("رام الله" to "فلسطين"),
+        "TLV" to ("تل أبيب" to "فلسطين"),
+        "HFA" to ("حيفا" to "فلسطين"),
+        "IST" to ("إسطنبول" to "تركيا"),
+        "SAW" to ("إسطنبول" to "تركيا"),
+        "ADB" to ("إزمير" to "تركيا"),
+        "ESB" to ("أنقرة" to "تركيا"),
+        "LCA" to ("لارنكا" to "قبرص"),
+        "TUN" to ("تونس" to "تونس"),
+        "ALG" to ("الجزائر" to "الجزائر"),
+        "CMN" to ("الدار البيضاء" to "المغرب"),
+        "FRA" to ("فرانكفورت" to "ألمانيا"),
+        "MUC" to ("ميونخ" to "ألمانيا"),
+        "BER" to ("برلين" to "ألمانيا"),
+        "DUS" to ("دوسلدورف" to "ألمانيا"),
+        "HAM" to ("هامبورغ" to "ألمانيا"),
+        "STR" to ("شتوتغارت" to "ألمانيا"),
+        "CDG" to ("باريس" to "فرنسا"),
+        "MRS" to ("مارسيليا" to "فرنسا"),
+        "LYS" to ("ليون" to "فرنسا"),
+        "BOD" to ("بوردو" to "فرنسا"),
+        "LHR" to ("لندن" to "بريطانيا"),
+        "MAN" to ("مانشستر" to "بريطانيا"),
+        "EDI" to ("إدنبرة" to "بريطانيا"),
+        "AMS" to ("أمستردام" to "هولندا"),
+        "BRU" to ("بروكسل" to "بلجيكا"),
+        "ZRH" to ("زيورخ" to "سويسرا"),
+        "GVA" to ("جنيف" to "سويسرا"),
+        "VIE" to ("فيينا" to "النمسا"),
+        "MXP" to ("ميلانو" to "إيطاليا"),
+        "FCO" to ("روما" to "إيطاليا"),
+        "PMO" to ("باليرمو" to "إيطاليا"),
+        "MAD" to ("مدريد" to "إسبانيا"),
+        "BCN" to ("برشلونة" to "إسبانيا"),
+        "LIS" to ("لشبونة" to "البرتغال"),
+        "ATH" to ("أثينا" to "اليونان"),
+        "SKG" to ("سالونيك" to "اليونان"),
+        "WAW" to ("وارسو" to "بولندا"),
+        "PRG" to ("براغ" to "التشيك"),
+        "BUD" to ("بودابست" to "المجر"),
+        "OTP" to ("بوخارست" to "رومانيا"),
+        "SOF" to ("صوفيا" to "بلغاريا"),
+        "BEG" to ("بلغراد" to "صربيا"),
+        "ZAG" to ("زغرب" to "كرواتيا"),
+        "ARN" to ("ستوكهولم" to "السويد"),
+        "GOT" to ("غوتنبرغ" to "السويد"),
+        "CPH" to ("كوبنهاغن" to "الدنمارك"),
+        "OSL" to ("أوسلو" to "النرويج"),
+        "HEL" to ("هلسنكي" to "فنلندا"),
+        "DUB" to ("دبلن" to "أيرلندا"),
+        "LUX" to ("لوكسمبورغ" to "لوكسمبورغ"),
+        "IAD" to ("أشبورن" to "أمريكا"),
+        "EWR" to ("نيوآرك" to "أمريكا"),
+        "JFK" to ("نيويورك" to "أمريكا"),
+        "BOS" to ("بوسطن" to "أمريكا"),
+        "ORD" to ("شيكاغو" to "أمريكا"),
+        "DFW" to ("دالاس" to "أمريكا"),
+        "IAH" to ("هيوستن" to "أمريكا"),
+        "LAX" to ("لوس أنجلوس" to "أمريكا"),
+        "SJC" to ("سان خوسيه" to "أمريكا"),
+        "SFO" to ("سان فرانسيسكو" to "أمريكا"),
+        "SEA" to ("سياتل" to "أمريكا"),
+        "MIA" to ("ميامي" to "أمريكا"),
+        "ATL" to ("أتلانتا" to "أمريكا"),
+        "DEN" to ("دنفر" to "أمريكا"),
+        "YYZ" to ("تورونتو" to "كندا"),
+        "YUL" to ("مونتريال" to "كندا"),
+        "YVR" to ("فانكوفر" to "كندا"),
+        "SIN" to ("سنغافورة" to "سنغافورة"),
+        "HKG" to ("هونغ كونغ" to "هونغ كونغ"),
+        "NRT" to ("طوكيو" to "اليابان"),
+        "KIX" to ("أوساكا" to "اليابان"),
+        "ICN" to ("سيول" to "كوريا الجنوبية"),
+        "SYD" to ("سيدني" to "أستراليا"),
+        "MEL" to ("ملبورن" to "أستراليا"),
+        "BOM" to ("مومباي" to "الهند"),
+        "DEL" to ("نيودلهي" to "الهند"),
+        "JNB" to ("جوهانسبرغ" to "جنوب أفريقيا")
+    )
+
+    private val COUNTRY_NAMES_AR: Map<String, String> = mapOf(
+        "JO" to "الأردن",
+        "AE" to "الإمارات",
+        "SA" to "السعودية",
+        "QA" to "قطر",
+        "KW" to "الكويت",
+        "BH" to "البحرين",
+        "OM" to "عُمان",
+        "EG" to "مصر",
+        "IQ" to "العراق",
+        "LB" to "لبنان",
+        "PS" to "فلسطين",
+        "TR" to "تركيا",
+        "CY" to "قبرص",
+        "DE" to "ألمانيا",
+        "FR" to "فرنسا",
+        "GB" to "بريطانيا",
+        "UK" to "بريطانيا",
+        "NL" to "هولندا",
+        "BE" to "بلجيكا",
+        "CH" to "سويسرا",
+        "AT" to "النمسا",
+        "IT" to "إيطاليا",
+        "ES" to "إسبانيا",
+        "PT" to "البرتغال",
+        "GR" to "اليونان",
+        "PL" to "بولندا",
+        "CZ" to "التشيك",
+        "HU" to "المجر",
+        "RO" to "رومانيا",
+        "BG" to "بلغاريا",
+        "SE" to "السويد",
+        "DK" to "الدنمارك",
+        "NO" to "النرويج",
+        "FI" to "فنلندا",
+        "IE" to "أيرلندا",
+        "US" to "أمريكا",
+        "CA" to "كندا",
+        "SG" to "سنغافورة",
+        "HK" to "هونغ كونغ",
+        "JP" to "اليابان",
+        "KR" to "كوريا الجنوبية",
+        "AU" to "أستراليا",
+        "IN" to "الهند"
+    )
+
+    fun resolveLocationFromTrace(traceBody: String?): WarpLocationInfo? {
+        if (traceBody.isNullOrBlank()) return null
+        var colo = ""
+        var loc = ""
+        for (rawLine in traceBody.lineSequence()) {
+            val line = rawLine.trim()
+            val eq = line.indexOf('=')
+            if (eq > 0 && eq < line.length - 1) {
+                val k = line.substring(0, eq).trim().lowercase(Locale.US)
+                val v = line.substring(eq + 1).trim().uppercase(Locale.US)
+                when (k) {
+                    "colo" -> colo = v
+                    "loc" -> loc = v
+                }
+            }
+        }
+        if (colo.isEmpty() && loc.isEmpty()) return null
+        val knownColo = if (colo.isNotEmpty()) COLO_LOCATIONS[colo] else null
+        if (knownColo != null) {
+            return WarpLocationInfo(
+                coloCode = colo,
+                countryCode = loc,
+                cityAr = knownColo.first,
+                countryAr = knownColo.second
+            )
+        }
+        val countryAr = if (loc.isNotEmpty()) {
+            COUNTRY_NAMES_AR[loc] ?: try {
+                Locale("", loc).getDisplayCountry(Locale("ar")).takeIf { it.isNotBlank() && it != loc } ?: "خادم كلاود فلير"
+            } catch (_: Exception) {
+                "خادم كلاود فلير"
+            }
+        } else {
+            "خادم كلاود فلير"
+        }
+        return WarpLocationInfo(
+            coloCode = colo,
+            countryCode = loc,
+            cityAr = "",
+            countryAr = countryAr
+        )
+    }
+
+    fun sortEndpointsList(list: MutableList<WarpEndpointStatus>) {
+        val activeConnectedKey = if (
+            com.ubour.vpn.core.VpnStateManager.state.value == com.ubour.vpn.core.VpnState.CONNECTED &&
+            com.ubour.vpn.core.VpnStateManager.currentMode.value == com.ubour.vpn.core.AppOperationMode.WARP_AND_ADBLOCK
+        ) {
+            com.ubour.vpn.core.VpnStateManager.activeWarpEndpoint.value
+        } else {
+            null
+        }
+        list.sortWith(
+            compareBy<WarpEndpointStatus> {
+                if (!activeConnectedKey.isNullOrBlank() && it.key == activeConnectedKey) 0 else 1
+            }.thenBy {
+                when (it.checkState) {
+                    EndpointCheckState.WORKING -> 0
+                    EndpointCheckState.TESTING -> 1
+                    EndpointCheckState.UNTESTED -> 2
+                    EndpointCheckState.FAILED -> 3
+                }
+            }.thenBy {
+                if (it.checkState == EndpointCheckState.WORKING && it.latencyMs > 0) it.latencyMs else Long.MAX_VALUE
+            }.thenByDescending {
+                if (it.checkState == EndpointCheckState.WORKING) (it.speedMbps ?: 0.0) else 0.0
+            }
+        )
+    }
+
     fun stopInteractiveProbe() {
+        cancelProbeRequested = true
+        activeSpeedHttpCall?.cancel()
         if (interactiveProbeActive.get()) {
             SingboxManager.stopProbe()
+        }
+    }
+
+    fun cancelBackgroundScanForConnect() {
+        cancelProbeRequested = true
+        activeSpeedHttpCall?.cancel()
+        fullScanJob?.cancel()
+        singleTestJob?.cancel()
+        synchronized(stateLock) {
+            singleTestQueue.clear()
+            managedEndpoints.forEach {
+                it.isSpeedTesting = false
+                it.isSingleTesting = false
+                if (it.checkState == EndpointCheckState.TESTING) {
+                    it.checkState = if (it.latencyMs > 0L) EndpointCheckState.WORKING else EndpointCheckState.UNTESTED
+                }
+            }
+            publishScanStateLocked(isFullRunning = false)
+        }
+        SingboxManager.stopProbe()
+    }
+
+    fun isAnyScanActive(): Boolean {
+        return (fullScanJob?.isActive == true) ||
+            (singleTestJob?.isActive == true) ||
+            interactiveProbeActive.get()
+    }
+
+    fun ensureEndpointsLoaded(context: Context): List<WarpEndpointStatus> {
+        synchronized(stateLock) {
+            if (!endpointsLoadedFromPrefs || managedEndpoints.isEmpty()) {
+                val baseList = DEFAULT_WARP_ENDPOINTS.toMutableList()
+                val existingManual = getManualEndpoint(context)
+                if (existingManual != null && !baseList.contains(existingManual)) {
+                    baseList.add(0, existingManual)
+                }
+                managedEndpoints.clear()
+                baseList.forEach { (h, p) ->
+                    managedEndpoints.add(
+                        WarpEndpointStatus(
+                            host = h,
+                            port = p,
+                            noteArabic = getPortNoteArabic(p)
+                        )
+                    )
+                }
+                loadCachedScanFromPrefsLocked(context)
+                sortEndpointsList(managedEndpoints)
+                endpointsLoadedFromPrefs = true
+                publishScanStateLocked(context)
+            } else {
+                val existingManual = getManualEndpoint(context)
+                if (existingManual != null && managedEndpoints.none { it.host == existingManual.first && it.port == existingManual.second }) {
+                    managedEndpoints.add(
+                        0,
+                        WarpEndpointStatus(
+                            host = existingManual.first,
+                            port = existingManual.second,
+                            noteArabic = getPortNoteArabic(existingManual.second)
+                        )
+                    )
+                    sortEndpointsList(managedEndpoints)
+                    publishScanStateLocked(context)
+                }
+            }
+            return snapshotEndpointsLocked()
+        }
+    }
+
+    fun prepareEndpointsForDialog(context: Context): List<WarpEndpointStatus> {
+        ensureEndpointsLoaded(context)
+        synchronized(stateLock) {
+            sortEndpointsList(managedEndpoints)
+            publishScanStateLocked(context)
+            return snapshotEndpointsLocked()
+        }
+    }
+
+    private fun snapshotEndpointsLocked(): List<WarpEndpointStatus> {
+        return managedEndpoints.map { it.copy() }
+    }
+
+    private fun publishScanStateLocked(
+        context: Context? = null,
+        isFullRunning: Boolean = (fullScanJob?.isActive == true)
+    ) {
+        val snapshot = snapshotEndpointsLocked()
+        val scanned = snapshot.count {
+            it.checkState == EndpointCheckState.WORKING || it.checkState == EndpointCheckState.FAILED
+        }
+        val working = snapshot.count { it.checkState == EndpointCheckState.WORKING }
+        val lastTime = if (context != null) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getLong(KEY_LAST_SCAN_TIME, 0L)
+        } else {
+            _scanState.value.lastScanTimestampMs
+        }
+        stateVersionCounter++
+        _scanState.value = WarpScanState(
+            items = snapshot,
+            isFullScanRunning = isFullRunning,
+            scannedCount = scanned,
+            totalCount = snapshot.size,
+            workingCount = working,
+            lastScanTimestampMs = lastTime,
+            version = stateVersionCounter
+        )
+    }
+
+    private fun saveCachedScanToPrefsLocked(context: Context) {
+        try {
+            val arr = JSONArray()
+            for (item in managedEndpoints) {
+                if (item.checkState == EndpointCheckState.WORKING || item.checkState == EndpointCheckState.FAILED) {
+                    val obj = JSONObject().apply {
+                        put("host", item.host)
+                        put("port", item.port)
+                        put("state", item.checkState.name)
+                        put("latencyMs", item.latencyMs)
+                        if (item.speedMbps != null) put("speedMbps", item.speedMbps!!)
+                        if (!item.locationArabic.isNullOrBlank()) put("locationArabic", item.locationArabic)
+                        if (!item.coloCode.isNullOrBlank()) put("coloCode", item.coloCode)
+                    }
+                    arr.put(obj)
+                }
+            }
+            val now = System.currentTimeMillis()
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_CACHED_SCAN_JSON, arr.toString())
+                .putLong(KEY_LAST_SCAN_TIME, now)
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to cache scan results: ${e.message}")
+        }
+    }
+
+    private fun loadCachedScanFromPrefsLocked(context: Context) {
+        try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_CACHED_SCAN_JSON, null) ?: return
+            val arr = JSONArray(raw)
+            val byKey = managedEndpoints.associateBy { it.key }
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val h = obj.optString("host", "")
+                val p = obj.optInt("port", 0)
+                val target = byKey["$h:$p"] ?: continue
+                val stateStr = obj.optString("state", EndpointCheckState.UNTESTED.name)
+                target.checkState = try {
+                    EndpointCheckState.valueOf(stateStr)
+                } catch (_: Exception) {
+                    EndpointCheckState.UNTESTED
+                }
+                target.latencyMs = obj.optLong("latencyMs", -1L)
+                if (obj.has("speedMbps")) {
+                    target.speedMbps = obj.optDouble("speedMbps")
+                }
+                val loc = obj.optString("locationArabic", "")
+                if (loc.isNotBlank()) target.locationArabic = loc
+                val colo = obj.optString("coloCode", "")
+                if (colo.isNotBlank()) target.coloCode = colo
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to load cached scan results: ${e.message}")
+        }
+    }
+
+    fun updateEndpointRuntimeStatus(
+        context: Context,
+        host: String,
+        port: Int,
+        latencyMs: Long,
+        locationArabic: String?,
+        coloCode: String? = null
+    ) {
+        if (host.isBlank() || port <= 0) return
+        ensureEndpointsLoaded(context)
+        synchronized(stateLock) {
+            val item = managedEndpoints.firstOrNull { it.host == host && it.port == port }
+            if (item != null) {
+                item.checkState = EndpointCheckState.WORKING
+                if (latencyMs > 0L) item.latencyMs = latencyMs
+                if (!locationArabic.isNullOrBlank()) item.locationArabic = locationArabic
+                if (!coloCode.isNullOrBlank()) item.coloCode = coloCode
+                sortEndpointsList(managedEndpoints)
+                saveCachedScanToPrefsLocked(context)
+                publishScanStateLocked(context)
+            }
+        }
+    }
+
+    fun getEndpointLocationArabic(context: Context, host: String, port: Int): String? {
+        ensureEndpointsLoaded(context)
+        synchronized(stateLock) {
+            return managedEndpoints.firstOrNull { it.host == host && it.port == port }?.locationArabic
+        }
+    }
+
+    fun getBestKnownWorkingEndpoints(context: Context): List<WarpEndpointStatus> {
+        ensureEndpointsLoaded(context)
+        synchronized(stateLock) {
+            return managedEndpoints
+                .filter { it.checkState == EndpointCheckState.WORKING && it.latencyMs > 0L }
+                .sortedBy { it.latencyMs }
+                .map { it.copy() }
+        }
+    }
+
+    fun startBackgroundFullScan(context: Context) {
+        val appCtx = context.applicationContext
+        ensureEndpointsLoaded(appCtx)
+        if (fullScanJob?.isActive == true) return
+
+        singleTestJob?.cancel()
+        activeSpeedHttpCall?.cancel()
+        cancelProbeRequested = false
+
+        val targets: List<Pair<String, Int>>
+        synchronized(stateLock) {
+            singleTestQueue.clear()
+            managedEndpoints.forEach {
+                it.checkState = EndpointCheckState.UNTESTED
+                it.latencyMs = -1L
+                it.isSpeedTesting = false
+                it.isSingleTesting = false
+            }
+            targets = managedEndpoints.map { it.host to it.port }
+            publishScanStateLocked(appCtx, isFullRunning = true)
+        }
+
+        fullScanJob = scannerScope.launch {
+            try {
+                scanEndpointsInteractive(
+                    context = appCtx,
+                    endpoints = targets,
+                    batchSize = 8,
+                    timeoutMs = 1350L,
+                    onBatchStarting = { batch ->
+                        val batchKeys = batch.map { "${it.first}:${it.second}" }.toSet()
+                        synchronized(stateLock) {
+                            managedEndpoints.forEach {
+                                if (batchKeys.contains(it.key)) {
+                                    it.checkState = EndpointCheckState.TESTING
+                                }
+                            }
+                            publishScanStateLocked(appCtx, isFullRunning = true)
+                        }
+                    },
+                    onBatchResult = { results ->
+                        val byKey = results.associateBy { "${it.host}:${it.port}" }
+                        synchronized(stateLock) {
+                            managedEndpoints.forEach { item ->
+                                val res = byKey[item.key]
+                                if (res != null) {
+                                    if (res.working) {
+                                        item.checkState = EndpointCheckState.WORKING
+                                        item.latencyMs = res.latencyMs
+                                        if (!res.locationArabic.isNullOrBlank()) {
+                                            item.locationArabic = res.locationArabic
+                                        }
+                                        if (!res.coloCode.isNullOrBlank()) {
+                                            item.coloCode = res.coloCode
+                                        }
+                                    } else {
+                                        item.checkState = EndpointCheckState.FAILED
+                                        item.latencyMs = -1L
+                                    }
+                                }
+                            }
+                            sortEndpointsList(managedEndpoints)
+                            saveCachedScanToPrefsLocked(appCtx)
+                            publishScanStateLocked(appCtx, isFullRunning = true)
+                        }
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Background full scan error: ${e.message}")
+            } finally {
+                synchronized(stateLock) {
+                    managedEndpoints.forEach {
+                        if (it.checkState == EndpointCheckState.TESTING) {
+                            it.checkState = EndpointCheckState.UNTESTED
+                        }
+                    }
+                    sortEndpointsList(managedEndpoints)
+                    saveCachedScanToPrefsLocked(appCtx)
+                    publishScanStateLocked(appCtx, isFullRunning = false)
+                }
+            }
+        }
+    }
+
+    fun stopBackgroundFullScan(context: Context? = null) {
+        cancelProbeRequested = true
+        fullScanJob?.cancel()
+        stopInteractiveProbe()
+        synchronized(stateLock) {
+            managedEndpoints.forEach {
+                if (it.checkState == EndpointCheckState.TESTING) {
+                    it.checkState = EndpointCheckState.UNTESTED
+                }
+            }
+            sortEndpointsList(managedEndpoints)
+            if (context != null) {
+                saveCachedScanToPrefsLocked(context.applicationContext)
+            }
+            publishScanStateLocked(context?.applicationContext, isFullRunning = false)
+        }
+    }
+
+    fun testSingleEndpoint(context: Context, host: String, port: Int) {
+        val appCtx = context.applicationContext
+        ensureEndpointsLoaded(appCtx)
+
+        if (fullScanJob?.isActive == true) {
+            stopBackgroundFullScan(appCtx)
+        }
+
+        val targetKey = "$host:$port"
+        synchronized(stateLock) {
+            val item = managedEndpoints.firstOrNull { it.key == targetKey } ?: return
+            if (item.isSingleTesting || item.isSpeedTesting) return
+            item.isSingleTesting = true
+            item.checkState = EndpointCheckState.TESTING
+            if (singleTestQueue.none { it.key == targetKey }) {
+                singleTestQueue.addLast(SingleEndpointTask(host, port, SingleTaskType.PING))
+            }
+            publishScanStateLocked(appCtx, isFullRunning = false)
+            ensureSingleTestWorkerRunningLocked(appCtx)
+        }
+    }
+
+    fun testSingleEndpointSpeed(context: Context, host: String, port: Int) {
+        val appCtx = context.applicationContext
+        ensureEndpointsLoaded(appCtx)
+
+        if (fullScanJob?.isActive == true) {
+            stopBackgroundFullScan(appCtx)
+        }
+
+        val targetKey = "$host:$port"
+        synchronized(stateLock) {
+            val item = managedEndpoints.firstOrNull { it.key == targetKey } ?: return
+            if (item.isSpeedTesting || item.isSingleTesting) return
+            item.isSpeedTesting = true
+            if (singleTestQueue.none { it.key == targetKey }) {
+                singleTestQueue.addLast(SingleEndpointTask(host, port, SingleTaskType.SPEED))
+            }
+            publishScanStateLocked(appCtx, isFullRunning = false)
+            ensureSingleTestWorkerRunningLocked(appCtx)
+        }
+    }
+
+    private fun ensureSingleTestWorkerRunningLocked(appCtx: Context) {
+        if (singleTestJob?.isActive == true) return
+        cancelProbeRequested = false
+        singleTestJob = scannerScope.launch {
+            try {
+                while (true) {
+                    val task = synchronized(stateLock) {
+                        if (cancelProbeRequested || singleTestQueue.isEmpty()) {
+                            null
+                        } else {
+                            singleTestQueue.removeFirst()
+                        }
+                    } ?: break
+
+                    when (task.type) {
+                        SingleTaskType.PING -> executeSinglePingTask(appCtx, task.host, task.port)
+                        SingleTaskType.SPEED -> executeSingleSpeedTask(appCtx, task.host, task.port)
+                    }
+                }
+            } finally {
+                synchronized(stateLock) {
+                    if (cancelProbeRequested || singleTestQueue.isEmpty()) {
+                        singleTestQueue.clear()
+                        var changed = false
+                        managedEndpoints.forEach {
+                            if (it.isSingleTesting || it.isSpeedTesting) {
+                                it.isSingleTesting = false
+                                it.isSpeedTesting = false
+                                changed = true
+                            }
+                            if (it.checkState == EndpointCheckState.TESTING) {
+                                it.checkState = if (it.latencyMs > 0L) EndpointCheckState.WORKING else EndpointCheckState.UNTESTED
+                                changed = true
+                            }
+                        }
+                        if (changed) {
+                            publishScanStateLocked(appCtx, isFullRunning = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun executeSinglePingTask(appCtx: Context, host: String, port: Int) {
+        val targetKey = "$host:$port"
+        try {
+            val baseConfig = getOrRegisterConfig(appCtx)
+            interactiveProbeActive.set(true)
+            val res = probeEndpointBatch(
+                context = appCtx,
+                baseConfig = baseConfig,
+                batch = listOf(host to port),
+                timeoutMs = 2200L,
+                earlyExitLatencyMs = -1L,
+                tightenTimeoutAfterHit = false,
+                shouldCancel = { cancelProbeRequested }
+            ).firstOrNull()
+
+            synchronized(stateLock) {
+                val item = managedEndpoints.firstOrNull { it.key == targetKey }
+                if (item != null) {
+                    item.isSingleTesting = false
+                    if (res?.working == true) {
+                        item.checkState = EndpointCheckState.WORKING
+                        item.latencyMs = res.latencyMs
+                        if (!res.locationArabic.isNullOrBlank()) item.locationArabic = res.locationArabic
+                        if (!res.coloCode.isNullOrBlank()) item.coloCode = res.coloCode
+                    } else if (!cancelProbeRequested) {
+                        item.checkState = EndpointCheckState.FAILED
+                        item.latencyMs = -1L
+                    } else {
+                        item.checkState = if (item.latencyMs > 0L) EndpointCheckState.WORKING else EndpointCheckState.UNTESTED
+                    }
+                }
+                // Keep current list order stable during individual manual checks so items never jump
+                saveCachedScanToPrefsLocked(appCtx)
+                publishScanStateLocked(appCtx, isFullRunning = false)
+            }
+            if (res?.working == true && isCurrentlyConnectedWarpEndpoint(host, port)) {
+                com.ubour.vpn.core.VpnStateManager.setActiveWarpLatencyMs(res.latencyMs)
+                if (!res.locationArabic.isNullOrBlank()) {
+                    com.ubour.vpn.core.VpnStateManager.setActiveWarpLocation(res.locationArabic)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Single endpoint test error on $targetKey: ${e.message}")
+            synchronized(stateLock) {
+                val item = managedEndpoints.firstOrNull { it.key == targetKey }
+                if (item != null) {
+                    item.isSingleTesting = false
+                    item.checkState = EndpointCheckState.FAILED
+                    item.latencyMs = -1L
+                }
+                publishScanStateLocked(appCtx, isFullRunning = false)
+            }
+        } finally {
+            interactiveProbeActive.set(false)
+        }
+    }
+
+    private suspend fun executeSingleSpeedTask(appCtx: Context, host: String, port: Int) {
+        val targetKey = "$host:$port"
+        try {
+            val res = measureEndpointSpeedMbps(
+                context = appCtx,
+                host = host,
+                port = port
+            )
+            synchronized(stateLock) {
+                val item = managedEndpoints.firstOrNull { it.key == targetKey }
+                if (item != null) {
+                    item.isSpeedTesting = false
+                    if (res.working) {
+                        item.checkState = EndpointCheckState.WORKING
+                        item.latencyMs = if (item.latencyMs > 0L && res.latencyMs > 0L) {
+                            minOf(item.latencyMs, res.latencyMs)
+                        } else {
+                            res.latencyMs
+                        }
+                        item.speedMbps = res.speedMbps
+                        if (!res.locationArabic.isNullOrBlank()) item.locationArabic = res.locationArabic
+                        if (!res.coloCode.isNullOrBlank()) item.coloCode = res.coloCode
+                    } else if (!cancelProbeRequested) {
+                        item.checkState = EndpointCheckState.FAILED
+                        item.latencyMs = -1L
+                    }
+                }
+                // Keep current list order stable during individual speed measurements so cards never jump
+                saveCachedScanToPrefsLocked(appCtx)
+                publishScanStateLocked(appCtx, isFullRunning = false)
+            }
+            if (res.working && isCurrentlyConnectedWarpEndpoint(host, port)) {
+                com.ubour.vpn.core.VpnStateManager.setActiveWarpLatencyMs(res.latencyMs)
+                if (!res.locationArabic.isNullOrBlank()) {
+                    com.ubour.vpn.core.VpnStateManager.setActiveWarpLocation(res.locationArabic)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Single speed test error on $targetKey: ${e.message}")
+            synchronized(stateLock) {
+                val item = managedEndpoints.firstOrNull { it.key == targetKey }
+                if (item != null) {
+                    item.isSpeedTesting = false
+                }
+                publishScanStateLocked(appCtx, isFullRunning = false)
+            }
         }
     }
 
@@ -250,20 +1046,24 @@ object WarpManager {
     private fun buildExpandedEndpointPool(): List<Pair<String, Int>> {
         val list = mutableListOf<Pair<String, Int>>(
             "162.159.195.1" to 4500,
-            "188.114.98.1" to 4500,
-            "188.114.97.1" to 4500,
-            "188.114.99.1" to 4500,
-            "188.114.96.1" to 4500,
-            "162.159.192.1" to 4500,
-            "162.159.192.1" to 854,
-            "162.159.193.1" to 4500,
-            "162.159.192.1" to 890,
             "188.114.98.1" to 2408,
-            "188.114.99.1" to 2408,
+            "162.159.192.1" to 854,
+            "188.114.96.1" to 500,
+            "188.114.97.1" to 890,
+            "162.159.193.1" to 1701,
+            "188.114.99.1" to 51820,
             "162.159.195.1" to 2408,
+            "188.114.96.1" to 4500,
+            "162.159.192.1" to 8443,
+            "188.114.97.1" to 4500,
+            "162.159.193.1" to 3478,
+            "188.114.98.1" to 4500,
+            "188.114.99.1" to 4500,
+            "162.159.192.1" to 4500,
+            "162.159.193.1" to 4500,
+            "188.114.99.1" to 2408,
             "188.114.96.1" to 2408,
             "162.159.192.1" to 500,
-            "162.159.192.1" to 1701,
             "162.159.192.1" to 2408,
             "162.159.193.1" to 2408,
             "162.159.192.1" to 51820
@@ -304,6 +1104,13 @@ object WarpManager {
         val ordered = mutableListOf<Pair<String, Int>>()
         if (!lastHost.isNullOrBlank() && lastPort > 0) {
             ordered.add(lastHost to lastPort)
+        }
+        synchronized(stateLock) {
+            managedEndpoints
+                .filter { it.checkState == EndpointCheckState.WORKING && it.latencyMs > 0L }
+                .sortedBy { it.latencyMs }
+                .take(2)
+                .forEach { ordered.add(it.host to it.port) }
         }
         ordered.addAll(DEFAULT_WARP_ENDPOINTS)
         return ordered.distinct()
@@ -419,7 +1226,27 @@ object WarpManager {
             .build()
     }
 
-    private fun probeSinglePortBlocking(socksPort: Int, timeoutMs: Long): Pair<Boolean, Long> {
+    private fun isCurrentlyConnectedWarpEndpoint(host: String, port: Int): Boolean {
+        val activeKey = com.ubour.vpn.core.VpnStateManager.activeWarpEndpoint.value
+        return com.ubour.vpn.core.VpnStateManager.state.value == com.ubour.vpn.core.VpnState.CONNECTED &&
+            com.ubour.vpn.core.VpnStateManager.currentMode.value == com.ubour.vpn.core.AppOperationMode.WARP_AND_ADBLOCK &&
+            !com.ubour.vpn.core.VpnStateManager.isRecoveringWarp.value &&
+            !com.ubour.vpn.core.VpnStateManager.isOptimizingWarp.value &&
+            SingboxManager.isRunning() &&
+            activeKey == "$host:$port"
+    }
+
+    private data class SinglePortProbeOutcome(
+        val working: Boolean,
+        val latencyMs: Long = -1L,
+        val locationInfo: WarpLocationInfo? = null
+    )
+
+    private fun probeSinglePortBlocking(
+        socksPort: Int,
+        timeoutMs: Long,
+        isAlreadyWarmTunnel: Boolean = false
+    ): SinglePortProbeOutcome {
         val client = buildTraceClientForPort(socksPort, timeoutMs)
         val req = Request.Builder()
             .url("https://1.1.1.1/cdn-cgi/trace")
@@ -428,14 +1255,27 @@ object WarpManager {
             .build()
         val startNs = System.nanoTime()
         return try {
+            var parsedLoc: WarpLocationInfo? = null
             val firstResult = client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 val ok = resp.isSuccessful && (body.contains("warp=on") || body.contains("warp=plus"))
                 val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                if (ok) (true to elapsedMs) else (false to -1L)
+                if (ok) {
+                    parsedLoc = resolveLocationFromTrace(body)
+                    true to elapsedMs
+                } else {
+                    false to -1L
+                }
             }
             if (!firstResult.first) {
-                return false to -1L
+                return SinglePortProbeOutcome(working = false)
+            }
+            if (isAlreadyWarmTunnel) {
+                return SinglePortProbeOutcome(
+                    working = true,
+                    latencyMs = firstResult.second,
+                    locationInfo = parsedLoc
+                )
             }
             // Measure warm-tunnel round-trip latency without initial WireGuard handshake jitter
             val warmStartNs = System.nanoTime()
@@ -443,18 +1283,58 @@ object WarpManager {
                 client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     val ok = resp.isSuccessful && (body.contains("warp=on") || body.contains("warp=plus"))
-                    if (ok) ((System.nanoTime() - warmStartNs) / 1_000_000L).coerceAtLeast(1L) else firstResult.second
+                    if (ok) {
+                        if (parsedLoc == null) parsedLoc = resolveLocationFromTrace(body)
+                        ((System.nanoTime() - warmStartNs) / 1_000_000L).coerceAtLeast(1L)
+                    } else {
+                        firstResult.second
+                    }
                 }
             } catch (_: Exception) {
                 firstResult.second
             }
-            true to minOf(firstResult.second, warmMs)
+            SinglePortProbeOutcome(
+                working = true,
+                latencyMs = minOf(firstResult.second, warmMs),
+                locationInfo = parsedLoc
+            )
         } catch (_: Exception) {
-            false to -1L
+            SinglePortProbeOutcome(working = false)
         }
     }
 
     private const val FAST_POP_LATENCY_MS = 100L
+    const val DIVERSE_SAMPLE_BATCH_SIZE = 10
+
+    private fun recordProbeBatchResults(context: Context, results: List<WarpProbeResult>) {
+        if (results.isEmpty()) return
+        ensureEndpointsLoaded(context)
+        val byKey = results.associateBy { "${it.host}:${it.port}" }
+        synchronized(stateLock) {
+            var changed = false
+            managedEndpoints.forEach { item ->
+                val res = byKey[item.key]
+                if (res != null) {
+                    if (res.working && res.latencyMs > 0L) {
+                        item.checkState = EndpointCheckState.WORKING
+                        item.latencyMs = res.latencyMs
+                        if (!res.locationArabic.isNullOrBlank()) item.locationArabic = res.locationArabic
+                        if (!res.coloCode.isNullOrBlank()) item.coloCode = res.coloCode
+                        changed = true
+                    } else if (item.checkState == EndpointCheckState.UNTESTED) {
+                        item.checkState = EndpointCheckState.FAILED
+                        item.latencyMs = -1L
+                        changed = true
+                    }
+                }
+            }
+            if (changed) {
+                sortEndpointsList(managedEndpoints)
+                saveCachedScanToPrefsLocked(context)
+                publishScanStateLocked(context)
+            }
+        }
+    }
 
     /**
      * Probes endpoints within a single Sing-box batch sequentially rather than firing
@@ -469,13 +1349,31 @@ object WarpManager {
         timeoutMs: Long = 1500L,
         earlyExitLatencyMs: Long = -1L,
         tightenTimeoutAfterHit: Boolean = false,
+        onProgress: ((Int, Int) -> Unit)? = null,
         shouldCancel: () -> Boolean = { false }
     ): List<WarpProbeResult> = withContext(Dispatchers.IO) {
         if (batch.isEmpty()) return@withContext emptyList()
         probeMutex.withLock {
+            var startedProbeProcess = false
             try {
-                if (!SingboxManager.startWarpProbeBatch(context, baseConfig, batch, SingboxManager.PROBE_BASE_PORT)) {
+                if (shouldCancel()) {
                     return@withLock batch.map { (h, p) -> WarpProbeResult(h, p, working = false) }
+                }
+                val needsProbeProcess = batch.any { (h, p) -> !isCurrentlyConnectedWarpEndpoint(h, p) }
+                if (needsProbeProcess) {
+                    val probeConfig = if (SingboxManager.isRunning()) {
+                        try {
+                            getOrRegisterProbeConfig(context)
+                        } catch (_: Exception) {
+                            baseConfig
+                        }
+                    } else {
+                        baseConfig
+                    }
+                    if (!SingboxManager.startWarpProbeBatch(context, probeConfig, batch, SingboxManager.PROBE_BASE_PORT)) {
+                        return@withLock batch.map { (h, p) -> WarpProbeResult(h, p, working = false) }
+                    }
+                    startedProbeProcess = true
                 }
                 val results = ArrayList<WarpProbeResult>(batch.size)
                 var bestLatencyMs = Long.MAX_VALUE
@@ -491,21 +1389,38 @@ object WarpManager {
                         break
                     }
 
+                    onProgress?.invoke(idx + 1, batch.size)
+
                     val (host, port) = pair
                     val portFailures = failedCountByPort[port] ?: 0
                     val effectiveTimeout = when {
                         tightenTimeoutAfterHit && bestLatencyMs < Long.MAX_VALUE -> {
-                            minOf(timeoutMs, (bestLatencyMs * 2L + 300L).coerceIn(550L, 1100L))
+                            minOf(timeoutMs, (bestLatencyMs * 3L + 450L).coerceIn(950L, 1400L))
                         }
-                        portFailures >= 2 -> minOf(timeoutMs, 650L)
+                        portFailures >= 2 -> minOf(timeoutMs, 1100L)
                         else -> timeoutMs
                     }
 
-                    val (ok, latMs) = probeSinglePortBlocking(
-                        socksPort = SingboxManager.PROBE_BASE_PORT + idx,
-                        timeoutMs = effectiveTimeout
+                    val useActiveTunnel = isCurrentlyConnectedWarpEndpoint(host, port)
+                    val outcome = probeSinglePortBlocking(
+                        socksPort = if (useActiveTunnel) SingboxManager.SOCKS_PORT else (SingboxManager.PROBE_BASE_PORT + idx),
+                        timeoutMs = effectiveTimeout,
+                        isAlreadyWarmTunnel = useActiveTunnel
                     )
-                    results.add(WarpProbeResult(host = host, port = port, working = ok, latencyMs = latMs))
+                    val ok = outcome.working
+                    val latMs = outcome.latencyMs
+                    val locAr = outcome.locationInfo?.formatDisplayArabic()
+                    val colo = outcome.locationInfo?.coloCode
+                    results.add(
+                        WarpProbeResult(
+                            host = host,
+                            port = port,
+                            working = ok,
+                            latencyMs = latMs,
+                            locationArabic = locAr,
+                            coloCode = colo
+                        )
+                    )
 
                     if (ok) {
                         if (latMs in 1 until bestLatencyMs) {
@@ -527,7 +1442,9 @@ object WarpManager {
                 }
                 results
             } finally {
-                SingboxManager.stopProbe()
+                if (startedProbeProcess) {
+                    SingboxManager.stopProbe()
+                }
             }
         }
     }
@@ -537,19 +1454,29 @@ object WarpManager {
         baseConfig: WarpConfig,
         candidates: List<Pair<String, Int>>,
         preferQuickFirst: Boolean = false,
-        batchSize: Int = 8,
-        timeoutMs: Long = 1800L,
+        batchSize: Int = DIVERSE_SAMPLE_BATCH_SIZE,
+        maxBatches: Int = 3,
+        timeoutMs: Long = 1600L,
+        onProgress: ((Int, Int) -> Unit)? = null,
         shouldCancel: () -> Boolean = { false }
     ): WarpProbeResult? = withContext(Dispatchers.IO) {
         if (candidates.isEmpty() || shouldCancel()) return@withContext null
 
         if (candidates.size == 1) {
             val single = candidates.first()
+            onProgress?.invoke(1, 1)
             val firstTry = probeEndpointBatch(context, baseConfig, listOf(single), timeoutMs = 3000L, shouldCancel = shouldCancel).firstOrNull()
-            if (firstTry?.working == true) return@withContext firstTry
+            if (firstTry?.working == true) {
+                recordProbeBatchResults(context, listOf(firstTry))
+                return@withContext firstTry
+            }
             if (shouldCancel()) return@withContext null
             val secondTry = probeEndpointBatch(context, baseConfig, listOf(single), timeoutMs = 3500L, shouldCancel = shouldCancel).firstOrNull()
-            return@withContext secondTry?.takeIf { it.working }
+            if (secondTry?.working == true) {
+                recordProbeBatchResults(context, listOf(secondTry))
+                return@withContext secondTry
+            }
+            return@withContext null
         }
 
         var remaining = candidates
@@ -559,6 +1486,7 @@ object WarpManager {
             Log.i(TAG, "Quick-checking preferred WARP endpoint: ${firstEp.first}:${firstEp.second}")
             val quickRes = probeEndpointBatch(context, baseConfig, listOf(firstEp), timeoutMs = 1500L, shouldCancel = shouldCancel).firstOrNull()
             if (quickRes?.working == true) {
+                recordProbeBatchResults(context, listOf(quickRes))
                 if (quickRes.latencyMs in 1..FAST_POP_LATENCY_MS) {
                     return@withContext quickRes
                 }
@@ -567,27 +1495,29 @@ object WarpManager {
             remaining = candidates.drop(1)
         }
 
-        val batches = remaining.chunked(batchSize.coerceAtLeast(1))
+        val batches = remaining.chunked(batchSize.coerceAtLeast(1)).take(maxBatches.coerceAtLeast(1))
         for ((bIdx, batch) in batches.withIndex()) {
             if (shouldCancel()) return@withContext null
             val effectiveBatchTimeout = if (bIdx == 0) minOf(timeoutMs, 1500L) else timeoutMs
-            Log.i(TAG, "Probing WARP batch ${bIdx + 1}/${batches.size} (${batch.size} endpoints, timeout=${effectiveBatchTimeout}ms)")
+            Log.i(TAG, "Probing diverse WARP sample batch ${bIdx + 1}/${batches.size} (${batch.size} endpoints, timeout=${effectiveBatchTimeout}ms)")
             val results = probeEndpointBatch(
                 context = context,
                 baseConfig = baseConfig,
                 batch = batch,
                 timeoutMs = effectiveBatchTimeout,
-                earlyExitLatencyMs = FAST_POP_LATENCY_MS,
+                earlyExitLatencyMs = -1L,
                 tightenTimeoutAfterHit = true,
+                onProgress = onProgress,
                 shouldCancel = shouldCancel
             )
-            val workingInBatch = results.filter { it.working }.toMutableList()
+            recordProbeBatchResults(context, results)
+            val workingInBatch = results.filter { it.working && it.latencyMs > 0L }.toMutableList()
             if (bIdx == 0 && fallbackCandidate != null) {
                 workingInBatch.add(fallbackCandidate)
             }
             val best = workingInBatch.minByOrNull { it.latencyMs }
             if (best != null) {
-                Log.i(TAG, "Selected fastest WARP endpoint from batch: ${best.host}:${best.port} (${best.latencyMs}ms)")
+                Log.i(TAG, "Selected fastest WARP endpoint from full batch scan (${workingInBatch.size} working): ${best.host}:${best.port} (${best.latencyMs}ms, loc=${best.locationArabic})")
                 return@withContext best
             }
         }
@@ -609,6 +1539,7 @@ object WarpManager {
         try {
             for (batch in batches) {
                 coroutineContext.ensureActive()
+                if (cancelProbeRequested) break
                 onBatchStarting(batch)
                 val results = probeEndpointBatch(
                     context = context,
@@ -616,9 +1547,11 @@ object WarpManager {
                     batch = batch,
                     timeoutMs = perEndpointTimeout,
                     earlyExitLatencyMs = -1L,
-                    tightenTimeoutAfterHit = false
+                    tightenTimeoutAfterHit = false,
+                    shouldCancel = { cancelProbeRequested }
                 )
                 coroutineContext.ensureActive()
+                if (cancelProbeRequested) break
                 onBatchResult(results)
             }
         } finally {
@@ -665,23 +1598,50 @@ object WarpManager {
         val baseConfig = getOrRegisterConfig(context)
         probeMutex.withLock {
             interactiveProbeActive.set(true)
+            var startedProbeProcess = false
             try {
-                val socksPort = SingboxManager.PROBE_BASE_PORT
-                if (!SingboxManager.startWarpProbeBatch(context, baseConfig, listOf(host to port), socksPort)) {
-                    return@withLock WarpProbeResult(host, port, working = false)
+                val useActiveTunnel = isCurrentlyConnectedWarpEndpoint(host, port)
+                val socksPort = if (useActiveTunnel) {
+                    SingboxManager.SOCKS_PORT
+                } else {
+                    SingboxManager.PROBE_BASE_PORT
+                }
+                if (!useActiveTunnel) {
+                    val probeConfig = if (SingboxManager.isRunning()) {
+                        try {
+                            getOrRegisterProbeConfig(context)
+                        } catch (_: Exception) {
+                            baseConfig
+                        }
+                    } else {
+                        baseConfig
+                    }
+                    if (!SingboxManager.startWarpProbeBatch(context, probeConfig, listOf(host to port), socksPort)) {
+                        return@withLock WarpProbeResult(host, port, working = false)
+                    }
+                    startedProbeProcess = true
                 }
 
-                var probe = probeSinglePortBlocking(socksPort, 3200L)
-                if (!probe.first) {
-                    probe = probeSinglePortBlocking(socksPort, 3500L)
+                var probe = probeSinglePortBlocking(socksPort, 3200L, isAlreadyWarmTunnel = useActiveTunnel)
+                if (!probe.working) {
+                    probe = probeSinglePortBlocking(socksPort, 3500L, isAlreadyWarmTunnel = useActiveTunnel)
                 }
-                if (!probe.first) {
+                if (!probe.working) {
                     return@withLock WarpProbeResult(host, port, working = false)
                 }
-                val latencyMs = probe.second
+                val latencyMs = probe.latencyMs
+                val locAr = probe.locationInfo?.formatDisplayArabic()
+                val colo = probe.locationInfo?.coloCode
 
                 val speedClient = probeBaseClient.newBuilder()
                     .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", socksPort)))
+                    .dns(object : Dns {
+                        override fun lookup(hostname: String): List<InetAddress> {
+                            val dohAddrs = resolveHostViaWarpDoh(socksPort, hostname)
+                            if (dohAddrs.isNotEmpty()) return dohAddrs
+                            return Dns.SYSTEM.lookup(hostname)
+                        }
+                    })
                     .connectTimeout(4500L, TimeUnit.MILLISECONDS)
                     .readTimeout(6000L, TimeUnit.MILLISECONDS)
                     .callTimeout(durationLimitMs + 5500L, TimeUnit.MILLISECONDS)
@@ -703,13 +1663,14 @@ object WarpManager {
                 val deadlineNs = System.nanoTime() + (durationLimitMs * 1_000_000L)
 
                 val call = speedClient.newCall(speedReq)
+                activeSpeedHttpCall = call
                 try {
                     call.execute().use { resp ->
                         if (resp.isSuccessful) {
                             val stream = resp.body?.byteStream()
                             if (stream != null) {
                                 val buf = ByteArray(65536)
-                                while (System.nanoTime() < deadlineNs) {
+                                while (System.nanoTime() < deadlineNs && !cancelProbeRequested) {
                                     val read = stream.read(buf)
                                     if (read <= 0) break
                                     val now = System.nanoTime()
@@ -734,6 +1695,8 @@ object WarpManager {
                     if (totalBytes == 0L) {
                         Log.w(TAG, "Speed stream interrupted on $host:$port -> ${e.message}")
                     }
+                } finally {
+                    activeSpeedHttpCall = null
                 }
 
                 val speedMbps = if (totalBytes > 0L && measureStartNs > 0L) {
@@ -755,14 +1718,18 @@ object WarpManager {
                     port = port,
                     working = true,
                     latencyMs = latencyMs,
-                    speedMbps = speedMbps
+                    speedMbps = speedMbps,
+                    locationArabic = locAr,
+                    coloCode = colo
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Speed test error on $host:$port -> ${e.message}")
                 WarpProbeResult(host, port, working = false)
             } finally {
                 interactiveProbeActive.set(false)
-                SingboxManager.stopProbe()
+                if (startedProbeProcess) {
+                    SingboxManager.stopProbe()
+                }
             }
         }
     }
@@ -772,6 +1739,108 @@ object WarpManager {
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    suspend fun getOrRegisterProbeConfig(
+        context: Context,
+        targetHost: String = "162.159.192.1",
+        targetPort: Int = 2408
+    ): WarpConfig = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mainPriv = prefs.getString(KEY_PRIVATE, null)
+        val savedPriv = prefs.getString("warp_probe_privkey", null)
+        val savedIpv4 = prefs.getString("warp_probe_ipv4", null)
+        val savedIpv6 = prefs.getString("warp_probe_ipv6", null)
+        val savedReservedStr = prefs.getString("warp_probe_reserved", null)
+
+        if (!savedPriv.isNullOrBlank() && savedPriv != mainPriv && !savedIpv4.isNullOrBlank() && !savedIpv6.isNullOrBlank() && !savedReservedStr.isNullOrBlank()) {
+            val reservedList = savedReservedStr.split(",").mapNotNull { it.toIntOrNull() }
+            return@withContext WarpConfig(
+                privateKey = savedPriv,
+                publicKey = prefs.getString("warp_probe_pubkey", "") ?: "",
+                peerPublicKey = prefs.getString("warp_probe_peerkey", "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=") ?: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                endpointHost = targetHost,
+                endpointPort = targetPort,
+                localIpv4 = savedIpv4,
+                localIpv6 = savedIpv6,
+                reserved = if (reservedList.size == 3) reservedList else listOf(122, 15, 67)
+            )
+        }
+
+        val (privKey, pubKey) = generateWireguardKeyPair(context)
+        val regUrl = "https://api.cloudflareclient.com/v0a2158/reg"
+        val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val jsonBody = JSONObject().apply {
+            put("install_id", "")
+            put("tos", sdf.format(Date()))
+            put("key", pubKey)
+            put("fcm_token", "")
+            put("type", "Android")
+            put("locale", "en_US")
+        }
+        val request = Request.Builder()
+            .url(regUrl)
+            .header("User-Agent", "okhttp/3.12.1")
+            .header("Content-Type", "application/json")
+            .post(jsonBody.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (response.isSuccessful) {
+                val root = JSONObject(response.body?.string().orEmpty())
+                val regId = root.optString("id", "")
+                val token = root.optString("token", "")
+                val configObj = root.optJSONObject("config")
+                val reservedBytes = decodeReserved(configObj?.optString("client_id", "").orEmpty())
+                val peerPub = configObj?.optJSONArray("peers")?.optJSONObject(0)?.optString("public_key", "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=") ?: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+                val addrs = configObj?.optJSONObject("interface")?.optJSONObject("addresses")
+                val v4 = addrs?.optString("v4", "172.16.0.2") ?: "172.16.0.2"
+                val v6 = addrs?.optString("v6", "2606:4700:110:8ee3:bc9f:edcc:8ad8:5252") ?: "2606:4700:110:8ee3:bc9f:edcc:8ad8:5252"
+                val v4Cidr = if (v4.contains("/")) v4 else "$v4/32"
+                val v6Cidr = if (v6.contains("/")) v6 else "$v6/128"
+                if (regId.isNotBlank() && token.isNotBlank()) {
+                    enableWarp(regId, token)
+                }
+                prefs.edit()
+                    .putString("warp_probe_privkey", privKey)
+                    .putString("warp_probe_pubkey", pubKey)
+                    .putString("warp_probe_peerkey", peerPub)
+                    .putString("warp_probe_ipv4", v4Cidr)
+                    .putString("warp_probe_ipv6", v6Cidr)
+                    .putString("warp_probe_reserved", reservedBytes.joinToString(","))
+                    .apply()
+                return@withContext WarpConfig(
+                    privateKey = privKey,
+                    publicKey = pubKey,
+                    peerPublicKey = peerPub,
+                    endpointHost = targetHost,
+                    endpointPort = targetPort,
+                    localIpv4 = v4Cidr,
+                    localIpv6 = v6Cidr,
+                    reserved = reservedBytes
+                )
+            }
+        }
+        getOrRegisterConfig(context, targetHost, targetPort)
+    }
+
+    suspend fun reRegisterConfig(
+        context: Context,
+        targetHost: String = "162.159.192.1",
+        targetPort: Int = 2408
+    ): WarpConfig = withContext(Dispatchers.IO) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_PRIVATE)
+            .remove(KEY_PUBLIC)
+            .remove(KEY_PEER_KEY)
+            .remove(KEY_IPV4)
+            .remove(KEY_IPV6)
+            .remove(KEY_RESERVED)
+            .apply()
+        getOrRegisterConfig(context, targetHost, targetPort)
+    }
+
     suspend fun getOrRegisterConfig(
         context: Context,
         targetHost: String = "162.159.192.1",
@@ -780,12 +1849,13 @@ object WarpManager {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedPriv = prefs.getString(KEY_PRIVATE, null)
         val savedIpv4 = prefs.getString(KEY_IPV4, null)
+        val savedIpv6 = prefs.getString(KEY_IPV6, null)
         val savedReservedStr = prefs.getString(KEY_RESERVED, null)
 
         val hostToUse = if (targetHost.isNotBlank()) targetHost else (prefs.getString(KEY_HOST, "162.159.192.1") ?: "162.159.192.1")
         val portToUse = if (targetPort > 0) targetPort else prefs.getInt(KEY_PORT, 2408)
 
-        if (!savedPriv.isNullOrBlank() && !savedIpv4.isNullOrBlank() && !savedReservedStr.isNullOrBlank()) {
+        if (!savedPriv.isNullOrBlank() && !savedIpv4.isNullOrBlank() && !savedIpv6.isNullOrBlank() && !savedReservedStr.isNullOrBlank()) {
             val reservedList = savedReservedStr.split(",").mapNotNull { it.toIntOrNull() }
             return@withContext WarpConfig(
                 privateKey = savedPriv,
@@ -794,7 +1864,7 @@ object WarpManager {
                 endpointHost = hostToUse,
                 endpointPort = portToUse,
                 localIpv4 = savedIpv4,
-                localIpv6 = prefs.getString(KEY_IPV6, null),
+                localIpv6 = savedIpv6,
                 reserved = if (reservedList.size == 3) reservedList else listOf(122, 15, 67)
             )
         }
@@ -918,6 +1988,31 @@ object WarpManager {
     }
 
     private fun generateWireguardKeyPair(context: Context): Pair<String, String> {
+        try {
+            val bin = SingboxManager.getExecutableBinary(context)
+            if (bin != null && bin.exists()) {
+                val proc = ProcessBuilder(bin.absolutePath, "generate", "wg-keypair")
+                    .redirectErrorStream(true)
+                    .start()
+                val output = proc.inputStream.bufferedReader().readText()
+                proc.waitFor()
+                var priv: String? = null
+                var pub: String? = null
+                for (line in output.lineSequence()) {
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("PrivateKey:", ignoreCase = true)) {
+                        priv = trimmed.substringAfter(":").trim()
+                    } else if (trimmed.startsWith("PublicKey:", ignoreCase = true)) {
+                        pub = trimmed.substringAfter(":").trim()
+                    }
+                }
+                if (!priv.isNullOrBlank() && !pub.isNullOrBlank()) {
+                    return Pair(priv, pub)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "sing-box wg-keypair fallback to Curve25519KeyGen: ${e.message}")
+        }
         return try {
             val random = java.security.SecureRandom()
             val rawPriv = ByteArray(32)

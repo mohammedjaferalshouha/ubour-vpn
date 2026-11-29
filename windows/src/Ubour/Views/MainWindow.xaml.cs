@@ -39,6 +39,18 @@ public partial class MainWindow : Window
     private int _isExiting;
     private WarpLocationInfo? _activeWarpLocation;
     private string _activeWarpProtocolLabel = "";
+    private bool _activeWarpIsMasque;
+    private bool _activeWarpMasqueHttp2;
+    private string _activeWarpEndpointHost = "";
+    private int _activeWarpEndpointPort;
+    private long _activeWarpLatencyMs;
+    private bool _isOptimizingWarp;
+    private bool _isSwitchingWarp;
+    private bool _suppressEndpointSelectionChanged;
+    private CancellationTokenSource? _warpOptimizeCts;
+    private string? _lastWarpEndpointStatusKey;
+    private WarpPathCandidate? _lastWarpEndpointStatusCandidate;
+    private string? _lastWarpEndpointStatusColor;
 
     private const double DefaultWindowHeight = 678;
 
@@ -157,7 +169,7 @@ public partial class MainWindow : Window
         RbWarpProtoWireGuard.Content = LocalizationManager.Get("WarpProtocolWireGuard", lang);
 
         LblWarpEndpoint.Text = LocalizationManager.Get("WarpEndpointLabel", lang);
-        TxtScanButton.Text = LocalizationManager.Get("BtnScanPorts", lang);
+        UpdateFastestButtonUI();
 
         TxtModeAdBlockTitle.Text = LocalizationManager.Get("ModeAdBlockOnly", lang);
         TxtModeAdBlockDesc.Text = LocalizationManager.Get("ModeAdBlockOnlyDesc", lang);
@@ -188,8 +200,112 @@ public partial class MainWindow : Window
         BtnCheckUpdate.Content = LocalizationManager.Get("SettingsCheckUpdate", lang);
         BtnDownloadUpdate.Content = LocalizationManager.Get("UpdateDownload", lang);
 
+        TxtLogsHeader.Text = lang == "ar" ? "سجل العمليات والتشخيص الفوري" : "Diagnostic & Operation Logs";
+        BtnCopyLogs.Content = lang == "ar" ? "نسخ السجل 📋" : "Copy Logs 📋";
+        BtnSaveLogs.Content = lang == "ar" ? "حفظ كملف 💾" : "Save File 💾";
+        BtnClearLogs.Content = lang == "ar" ? "مسح 🗑" : "Clear 🗑";
+
+        RefreshWarpEndpointsLanguage(lang);
+        RefreshWarpEndpointStatusForLanguage(lang);
         UpdateTrayContextMenu();
         UpdateStatusUI();
+    }
+
+    private void RefreshWarpEndpointsLanguage(string lang)
+    {
+        if (CmbWarpEndpoints?.ItemsSource is System.Collections.IEnumerable items)
+        {
+            bool changed = false;
+            foreach (var obj in items)
+            {
+                if (obj is WarpEndpointItem ep && ep.LocationInfo != null)
+                {
+                    ep.LocationName = ep.LocationInfo.FormatDisplay(lang);
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                var selected = CmbWarpEndpoints.SelectedItem;
+                _suppressEndpointSelectionChanged = true;
+                try
+                {
+                    CmbWarpEndpoints.Items.Refresh();
+                    CmbWarpEndpoints.SelectedItem = null;
+                    CmbWarpEndpoints.SelectedItem = selected;
+                }
+                finally
+                {
+                    _suppressEndpointSelectionChanged = false;
+                }
+            }
+        }
+    }
+
+    private void SetLocalizedWarpEndpointStatus(string localizationKey, WarpPathCandidate? candidate, string colorHex)
+    {
+        _lastWarpEndpointStatusKey = localizationKey;
+        _lastWarpEndpointStatusCandidate = candidate;
+        _lastWarpEndpointStatusColor = colorHex;
+        RefreshWarpEndpointStatusForLanguage(_settings.Language);
+    }
+
+    private void RefreshWarpEndpointStatusForLanguage(string lang)
+    {
+        if (TxtWarpEndpointStatus == null) return;
+
+        if (!string.IsNullOrWhiteSpace(_lastWarpEndpointStatusKey))
+        {
+            if (!string.IsNullOrWhiteSpace(_lastWarpEndpointStatusColor))
+            {
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(_lastWarpEndpointStatusColor)!);
+            }
+
+            if (_lastWarpEndpointStatusCandidate != null)
+            {
+                string label = _lastWarpEndpointStatusCandidate.FormatEndpointLabel();
+                string metrics = BuildMetricsSummary(
+                    _lastWarpEndpointStatusCandidate.LatencyMs,
+                    _lastWarpEndpointStatusCandidate.DownloadMbps,
+                    _lastWarpEndpointStatusCandidate.Location?.FormatDisplay(lang)
+                );
+                TxtWarpEndpointStatus.Text = _lastWarpEndpointStatusKey == "FastestSwitchRestoredPrevious"
+                    ? string.Format(LocalizationManager.Get(_lastWarpEndpointStatusKey, lang), label)
+                    : string.Format(LocalizationManager.Get(_lastWarpEndpointStatusKey, lang), label, metrics);
+            }
+            else
+            {
+                TxtWarpEndpointStatus.Text = LocalizationManager.Get(_lastWarpEndpointStatusKey, lang);
+            }
+            return;
+        }
+
+        if (CmbWarpEndpoints?.SelectedItem is WarpEndpointItem item)
+        {
+            if (item.WasScanned && item.IsReachable)
+            {
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
+                string loc = item.LocationInfo != null ? item.LocationInfo.FormatDisplay(lang) : item.LocationName;
+                string metrics = BuildMetricsSummary(item.EffectiveLatencyMs, item.DownloadMbps, loc);
+                TxtWarpEndpointStatus.Text = string.Format(LocalizationManager.Get("PortScanFoundSpeed", lang), item.Host, item.Port, metrics);
+            }
+            else if (item.WasScanned && !item.IsReachable)
+            {
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")!);
+                TxtWarpEndpointStatus.Text = lang == "ar"
+                    ? $"المنفذ المحدد: {item.Host}:{item.Port} (غير مستجيب حالياً)"
+                    : $"Selected endpoint: {item.Host}:{item.Port} (no WireGuard response)";
+            }
+            else
+            {
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
+                TxtWarpEndpointStatus.Text = string.Format(
+                    lang == "ar" ? "المنفذ المعتمد: {0}:{1}" : "Selected endpoint: {0}:{1}",
+                    item.Host,
+                    item.Port
+                );
+            }
+        }
     }
 
     private void ApplyTheme(string theme)
@@ -197,6 +313,7 @@ public partial class MainWindow : Window
         _settings.Theme = theme;
         _settings.Save();
         TxtThemeIcon.Text = theme == "dark" ? "☀️" : "🌙";
+        TxtThemeIcon.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(theme == "dark" ? "#FBBF24" : "#475569")!);
         ThemeManager.ApplyTheme(Application.Current.Resources, theme);
     }
 
@@ -273,6 +390,14 @@ public partial class MainWindow : Window
             ? _activeWarpLocation.FormatDisplay(lang)
             : "";
 
+        if (_activeWarpLatencyMs > 0)
+        {
+            string latText = $"{_activeWarpLatencyMs} ms";
+            suffix = string.IsNullOrWhiteSpace(suffix)
+                ? latText
+                : $"{suffix} • {latText}";
+        }
+
         if (!string.IsNullOrWhiteSpace(_activeWarpProtocolLabel))
         {
             suffix = string.IsNullOrWhiteSpace(suffix)
@@ -289,8 +414,57 @@ public partial class MainWindow : Window
         CardModeAdBlock.Opacity = enabled ? 1.0 : 0.6;
         CardModeVpnOnly.Opacity = enabled ? 1.0 : 0.6;
         CardModeVpnAdBlock.Opacity = enabled ? 1.0 : 0.6;
-        WarpSubModeContainer.IsEnabled = enabled;
+        WarpSubModeRow.IsEnabled = enabled;
+        WarpSubModeRow.Opacity = enabled ? 1.0 : 0.6;
+        WarpProtocolRow.IsEnabled = enabled;
+        WarpProtocolRow.Opacity = enabled ? 1.0 : 0.6;
+        CmbWarpEndpoints.IsEnabled = enabled;
+        CmbWarpEndpoints.Opacity = enabled ? 1.0 : 0.6;
         DpiSubModeContainer.IsEnabled = enabled;
+        UpdateFastestButtonUI();
+    }
+
+    private void UpdateFastestButtonUI()
+    {
+        if (BtnScanWarpPorts == null || TxtScanButton == null || TxtScanIcon == null || _settings == null) return;
+
+        string lang = _settings.Language;
+
+        if (_isOptimizingWarp)
+        {
+            BtnScanWarpPorts.IsEnabled = false;
+            BtnScanWarpPorts.Opacity = 0.8;
+            BtnScanWarpPorts.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#0284C7")!);
+            TxtScanIcon.Text = "⏳";
+            TxtScanButton.Text = LocalizationManager.Get(_isSwitchingWarp ? "SwitchingToFastest" : "SearchingFastest", lang);
+            return;
+        }
+
+        if (_currentState == VpnState.CONNECTED && _settings.SelectedMode == AppOperationMode.WARP_AND_ADBLOCK)
+        {
+            BtnScanWarpPorts.IsEnabled = true;
+            BtnScanWarpPorts.Opacity = 1.0;
+            BtnScanWarpPorts.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F97316")!);
+            TxtScanIcon.Text = "⚡";
+            TxtScanButton.Text = LocalizationManager.Get("BtnSwitchFastest", lang);
+            return;
+        }
+
+        if (_currentState == VpnState.DISCONNECTED)
+        {
+            BtnScanWarpPorts.IsEnabled = true;
+            BtnScanWarpPorts.Opacity = 1.0;
+            BtnScanWarpPorts.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981")!);
+            TxtScanIcon.Text = "⚡";
+            TxtScanButton.Text = LocalizationManager.Get("BtnConnectFastest", lang);
+            return;
+        }
+
+        BtnScanWarpPorts.IsEnabled = false;
+        BtnScanWarpPorts.Opacity = 0.5;
+        BtnScanWarpPorts.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981")!);
+        TxtScanIcon.Text = "⚡";
+        TxtScanButton.Text = LocalizationManager.Get("BtnConnectFastest", lang);
     }
 
     private void SetSelectedModeUI(AppOperationMode mode)
@@ -411,45 +585,64 @@ public partial class MainWindow : Window
 
     private void CmbWarpEndpoints_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_suppressEndpointSelectionChanged) return;
+
         if (CmbWarpEndpoints.SelectedItem is WarpEndpointItem item)
         {
+            _lastWarpEndpointStatusKey = null;
+            _lastWarpEndpointStatusCandidate = null;
             _settings.WarpEndpointHost = item.Host;
             _settings.WarpEndpointPort = item.Port;
             _settings.Save();
+            RefreshWarpEndpointStatusForLanguage(_settings.Language);
+        }
+    }
 
-            if (item.WasScanned && item.IsReachable)
+    private void SetEndpointsDropdownSource(System.Collections.Generic.List<WarpEndpointItem> endpoints, string? preferredHost = null, int preferredPort = 0)
+    {
+        if (endpoints.Count == 0) return;
+
+        _suppressEndpointSelectionChanged = true;
+        try
+        {
+            CmbWarpEndpoints.ItemsSource = endpoints;
+            WarpEndpointItem? target = null;
+            if (!string.IsNullOrWhiteSpace(preferredHost) && preferredPort > 0)
             {
-                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                string metrics = BuildEndpointMetricsText(item);
-                TxtWarpEndpointStatus.Text = string.Format(
-                    LocalizationManager.Get("PortScanFoundSpeed", _settings.Language),
-                    item.Host,
-                    item.Port,
-                    metrics
-                );
+                target = endpoints.FirstOrDefault(x =>
+                    string.Equals(x.Host, preferredHost, StringComparison.OrdinalIgnoreCase) &&
+                    x.Port == preferredPort);
             }
-            else if (item.WasScanned && !item.IsReachable)
+
+            target ??= endpoints.FirstOrDefault(x => x.IsReachable)
+                       ?? endpoints.FirstOrDefault(x =>
+                           string.Equals(x.Host, _settings.WarpEndpointHost, StringComparison.OrdinalIgnoreCase) &&
+                           x.Port == _settings.WarpEndpointPort)
+                       ?? endpoints.FirstOrDefault();
+
+            if (target != null)
             {
-                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")!);
-                TxtWarpEndpointStatus.Text = _settings.Language == "ar"
-                    ? $"المنفذ المحدد: {item.Host}:{item.Port} (غير مستجيب حالياً)"
-                    : $"Selected endpoint: {item.Host}:{item.Port} (no WireGuard response)";
+                CmbWarpEndpoints.SelectedItem = target;
             }
-            else
-            {
-                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                TxtWarpEndpointStatus.Text = string.Format(
-                    _settings.Language == "ar" ? "المنفذ المعتمد: {0}:{1}" : "Selected endpoint: {0}:{1}",
-                    item.Host,
-                    item.Port
-                );
-            }
+        }
+        finally
+        {
+            _suppressEndpointSelectionChanged = false;
         }
     }
 
     private static string BuildEndpointMetricsText(WarpEndpointItem item)
     {
-        return BuildMetricsSummary(item.LatencyMs, item.DownloadMbps, item.LocationName);
+        return BuildMetricsSummary(item.EffectiveLatencyMs, item.DownloadMbps, item.LocationName);
+    }
+
+    private string BuildCandidateMetricsText(WarpPathCandidate candidate)
+    {
+        return BuildMetricsSummary(
+            candidate.LatencyMs,
+            candidate.DownloadMbps,
+            candidate.Location?.FormatDisplay(_settings.Language)
+        );
     }
 
     private static string BuildMetricsSummary(long latencyMs, double downloadMbps, string? locationName)
@@ -463,110 +656,488 @@ public partial class MainWindow : Window
 
     private async void BtnScanWarpPorts_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_currentState == VpnState.CONNECTED || _currentState == VpnState.CONNECTING)
+        e.Handled = true;
+        if (_isOptimizingWarp) return;
+
+        if (_currentState == VpnState.DISCONNECTED)
         {
-            string notice = LocalizationManager.Get("LockNotice", _settings.Language);
-            MessageBox.Show(this, notice, LocalizationManager.Get("AppName", _settings.Language), MessageBoxButton.OK, MessageBoxImage.Information);
+            await ConnectToFastestWarpAsync();
             return;
         }
 
+        if (_currentState == VpnState.CONNECTED && _settings.SelectedMode == AppOperationMode.WARP_AND_ADBLOCK)
+        {
+            await SwitchToFastestWhileConnectedAsync();
+            return;
+        }
+
+        string notice = LocalizationManager.Get("LockNotice", _settings.Language);
+        MessageBox.Show(this, notice, LocalizationManager.Get("AppName", _settings.Language), MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private async Task ConnectToFastestWarpAsync()
+    {
+        string lang = _settings.Language;
+        string protocol = _settings.WarpProtocol ?? "Auto";
+        bool allowMasque = !string.Equals(protocol, "WireGuard", StringComparison.OrdinalIgnoreCase);
+        bool allowWireGuard = !string.Equals(protocol, "MASQUE", StringComparison.OrdinalIgnoreCase);
+
+        CancelWarpOptimization();
+        var cts = new CancellationTokenSource();
+        _warpOptimizeCts = cts;
+        _isOptimizingWarp = true;
+        _isSwitchingWarp = false;
+        SetModeControlsEnabled(false);
+
+        WarpPathCandidate? winningCandidate = null;
+        bool proceedToConnect = false;
+
         try
         {
-            BtnScanWarpPorts.IsEnabled = false;
-            TxtScanButton.Text = LocalizationManager.Get("ScanningPorts", _settings.Language);
-            TxtScanIcon.Text = "⏳";
+            TxtStatusDesc.Text = LocalizationManager.Get("ScanningPortsReal", lang);
             TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#38BDF8")!);
-            TxtWarpEndpointStatus.Text = LocalizationManager.Get("ScanningPortsReal", _settings.Language);
+            TxtWarpEndpointStatus.Text = LocalizationManager.Get("ScanningPortsReal", lang);
 
-            bool probeMasque = !string.Equals(_settings.WarpProtocol, "WireGuard", StringComparison.OrdinalIgnoreCase);
-            var wgScanTask = WarpManager.ScanEndpointsAsync(_baseDir, _settings.Language);
-            Task<(WarpConnectivityResult Result, bool UsedHttp2)>? masqueProbeTask = probeMasque
+            Task<System.Collections.Generic.List<WarpEndpointItem>>? wgScanTask = allowWireGuard
+                ? WarpManager.ScanEndpointsAsync(_baseDir, lang, cancellationToken: cts.Token)
+                : null;
+            Task<(WarpConnectivityResult Result, bool UsedHttp2)>? masqueProbeTask = allowMasque
                 ? UsqueManager.VerifyMasqueConnectivityAsync(_baseDir, allowHttp2Fallback: true, timeoutMs: 6500, measureSpeed: true)
                 : null;
 
+            var pendingTasks = new System.Collections.Generic.List<Task>();
+            if (wgScanTask != null) pendingTasks.Add(wgScanTask);
+            if (masqueProbeTask != null) pendingTasks.Add(masqueProbeTask);
+            if (pendingTasks.Count > 0)
+            {
+                await Task.WhenAll(pendingTasks).ConfigureAwait(true);
+            }
+
+            if (cts.IsCancellationRequested || _currentState != VpnState.DISCONNECTED)
+            {
+                return;
+            }
+
+            var candidates = new System.Collections.Generic.List<WarpPathCandidate>();
+
             if (masqueProbeTask != null)
             {
-                await Task.WhenAll(wgScanTask, masqueProbeTask).ConfigureAwait(true);
+                var (mRes, usedH2) = masqueProbeTask.Result;
+                if (mRes.Success)
+                {
+                    candidates.Add(new WarpPathCandidate
+                    {
+                        IsMasque = true,
+                        MasqueUseHttp2 = usedH2,
+                        Host = UsqueManager.ReadEndpointHost(UsqueManager.ResolveDefaultConfigPath(), usedH2),
+                        Port = 443,
+                        LatencyMs = Math.Max(1, mRes.LatencyMs),
+                        DownloadMbps = mRes.DownloadMbps,
+                        Location = mRes.Location
+                    });
+                }
+            }
+
+            if (wgScanTask != null)
+            {
+                var endpoints = wgScanTask.Result;
+                if (endpoints.Count > 0)
+                {
+                    var reachableWg = endpoints.Where(x => x.IsReachable).ToList();
+                    var speedVerifiedWg = reachableWg.Where(x => x.DownloadMbps > 0).ToList();
+                    var wgPool = speedVerifiedWg.Count > 0 ? speedVerifiedWg : reachableWg;
+                    foreach (var ep in wgPool)
+                    {
+                        candidates.Add(ep.ToCandidate());
+                    }
+
+                    var topWg = reachableWg.FirstOrDefault();
+                    if (topWg != null)
+                    {
+                        _settings.WarpEndpointHost = topWg.Host;
+                        _settings.WarpEndpointPort = topWg.Port;
+                        _settings.Save();
+                    }
+                    SetEndpointsDropdownSource(endpoints, topWg?.Host, topWg?.Port ?? 0);
+                }
+            }
+
+            winningCandidate = WarpFastestSelector.SelectBestCandidate(candidates);
+            if (winningCandidate == null)
+            {
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")!);
+                TxtWarpEndpointStatus.Text = LocalizationManager.Get(
+                    allowWireGuard ? "PortScanNoneFound" : "FastestNoWorkingPath",
+                    lang
+                );
+                return;
+            }
+
+            if (!winningCandidate.IsMasque)
+            {
+                _settings.WarpEndpointHost = winningCandidate.Host;
+                _settings.WarpEndpointPort = winningCandidate.Port;
+                _settings.Save();
+                if (CmbWarpEndpoints.ItemsSource is System.Collections.Generic.List<WarpEndpointItem> currentList)
+                {
+                    SetEndpointsDropdownSource(currentList, winningCandidate.Host, winningCandidate.Port);
+                }
+            }
+
+            proceedToConnect = true;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"[WARP] Connect-fastest scan failed: {ex.Message}");
+        }
+        finally
+        {
+            _isOptimizingWarp = false;
+            _isSwitchingWarp = false;
+            if (ReferenceEquals(_warpOptimizeCts, cts))
+            {
+                _warpOptimizeCts = null;
+            }
+            cts.Dispose();
+
+            if (!proceedToConnect && _currentState == VpnState.DISCONNECTED)
+            {
+                UpdateStatusUI();
+            }
+        }
+
+        if (proceedToConnect && winningCandidate != null && _currentState == VpnState.DISCONNECTED)
+        {
+            await StartConnectionAsync(preferredWarpTarget: winningCandidate);
+            if (_currentState == VpnState.CONNECTED && _settings.SelectedMode == AppOperationMode.WARP_AND_ADBLOCK)
+            {
+                if (winningCandidate.LatencyMs > 0 && (_activeWarpLatencyMs <= 0 || winningCandidate.LatencyMs < _activeWarpLatencyMs))
+                {
+                    _activeWarpLatencyMs = winningCandidate.LatencyMs;
+                    UpdateStatusUI();
+                }
+
+                var activeDisplay = new WarpPathCandidate
+                {
+                    IsMasque = _activeWarpIsMasque,
+                    MasqueUseHttp2 = _activeWarpMasqueHttp2,
+                    Host = _activeWarpEndpointHost,
+                    Port = _activeWarpEndpointPort,
+                    LatencyMs = _activeWarpLatencyMs > 0 ? _activeWarpLatencyMs : winningCandidate.LatencyMs,
+                    DownloadMbps = winningCandidate.DownloadMbps,
+                    Location = _activeWarpLocation ?? winningCandidate.Location
+                };
+
+                SetLocalizedWarpEndpointStatus("FastestConnectedSuccess", activeDisplay, "#34D399");
+            }
+        }
+    }
+
+    private async Task SwitchToFastestWhileConnectedAsync()
+    {
+        if (_currentState != VpnState.CONNECTED || _settings.SelectedMode != AppOperationMode.WARP_AND_ADBLOCK) return;
+
+        string lang = _settings.Language;
+        string protocol = _settings.WarpProtocol ?? "Auto";
+        bool allowMasque = !string.Equals(protocol, "WireGuard", StringComparison.OrdinalIgnoreCase);
+        bool allowWireGuard = !string.Equals(protocol, "MASQUE", StringComparison.OrdinalIgnoreCase);
+        bool withAdBlock = _settings.WarpEnableAdBlock;
+
+        bool prevWasMasque = _activeWarpIsMasque;
+        bool prevMasqueHttp2 = _activeWarpMasqueHttp2;
+        string prevHost = string.IsNullOrWhiteSpace(_activeWarpEndpointHost) ? _settings.WarpEndpointHost : _activeWarpEndpointHost;
+        int prevPort = _activeWarpEndpointPort > 0 ? _activeWarpEndpointPort : _settings.WarpEndpointPort;
+        WarpLocationInfo? prevLocation = _activeWarpLocation;
+        long prevLatencyMs = _activeWarpLatencyMs;
+
+        CancelWarpOptimization();
+        var cts = new CancellationTokenSource();
+        _warpOptimizeCts = cts;
+        _isOptimizingWarp = true;
+        _isSwitchingWarp = false;
+        UpdateFastestButtonUI();
+
+        try
+        {
+            TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#38BDF8")!);
+            TxtWarpEndpointStatus.Text = LocalizationManager.Get("ScanningCurrentAndAlternatives", lang);
+            TxtStatusDesc.Text = LocalizationManager.Get("ScanningCurrentAndAlternatives", lang);
+
+            // 1. Measure the currently active tunnel through its live local proxy on port 2080
+            var currentProbeTask = _singbox.ProbeWarpThroughRunningProxyAsync(2080, timeoutMs: 4500, measureSpeed: true);
+
+            // 2. Simultaneously probe WireGuard endpoints directly outside TUN (via UDP CandidateIps direct rule)
+            Task<System.Collections.Generic.List<WarpEndpointItem>>? wgScanTask = allowWireGuard
+                ? WarpManager.ScanEndpointsAsync(
+                    _baseDir,
+                    lang,
+                    excludeSpeedProbeHost: prevWasMasque ? null : prevHost,
+                    excludeSpeedProbePort: prevWasMasque ? 0 : prevPort,
+                    cancellationToken: cts.Token)
+                : null;
+
+            // 3. Probe MASQUE directly outside TUN when eligible
+            Task<(WarpConnectivityResult Result, bool UsedHttp2)>? masqueProbeTask = null;
+            Task<WarpConnectivityResult>? masqueAltTransportTask = null;
+            bool masqueAltIsHttp2 = false;
+
+            if (allowMasque && !prevWasMasque)
+            {
+                masqueProbeTask = UsqueManager.VerifyMasqueConnectivityAsync(
+                    _baseDir,
+                    allowHttp2Fallback: true,
+                    timeoutMs: 6500,
+                    measureSpeed: true);
+            }
+            else if (allowMasque && prevWasMasque && prevMasqueHttp2)
+            {
+                // Currently on MASQUE HTTP/2: check whether HTTP/3 QUIC recovered and is faster
+                masqueAltIsHttp2 = false;
+                masqueAltTransportTask = UsqueManager.VerifyMasqueTransportAsync(
+                    _baseDir,
+                    useHttp2: false,
+                    timeoutMs: 6000,
+                    measureSpeed: true);
+            }
+
+            var probeTasks = new System.Collections.Generic.List<Task> { currentProbeTask };
+            if (wgScanTask != null) probeTasks.Add(wgScanTask);
+            if (masqueProbeTask != null) probeTasks.Add(masqueProbeTask);
+            if (masqueAltTransportTask != null) probeTasks.Add(masqueAltTransportTask);
+            await Task.WhenAll(probeTasks).ConfigureAwait(true);
+
+            if (cts.IsCancellationRequested || _currentState != VpnState.CONNECTED)
+            {
+                return;
+            }
+
+            var currentProbe = currentProbeTask.Result;
+            WarpPathCandidate? currentCandidate = currentProbe.Success
+                ? new WarpPathCandidate
+                {
+                    IsMasque = prevWasMasque,
+                    MasqueUseHttp2 = prevMasqueHttp2,
+                    Host = prevHost,
+                    Port = prevWasMasque ? 443 : prevPort,
+                    LatencyMs = Math.Max(1, currentProbe.LatencyMs),
+                    DownloadMbps = currentProbe.DownloadMbps,
+                    Location = currentProbe.Location ?? prevLocation
+                }
+                : null;
+
+            // If locked to MASQUE HTTP/3 and current tunnel looks degraded, also test HTTP/2 as an alternative
+            if (allowMasque && prevWasMasque && !prevMasqueHttp2 &&
+                masqueAltTransportTask == null &&
+                (currentCandidate == null || currentCandidate.LatencyMs > 250 || (currentCandidate.DownloadMbps > 0 && currentCandidate.DownloadMbps < 5.0)))
+            {
+                masqueAltIsHttp2 = true;
+                var h2Probe = await UsqueManager.VerifyMasqueTransportAsync(
+                    _baseDir,
+                    useHttp2: true,
+                    timeoutMs: 6000,
+                    measureSpeed: true).ConfigureAwait(true);
+                if (cts.IsCancellationRequested || _currentState != VpnState.CONNECTED) return;
+                masqueAltTransportTask = Task.FromResult(h2Probe);
+            }
+
+            var candidates = new System.Collections.Generic.List<WarpPathCandidate>();
+
+            if (masqueProbeTask != null)
+            {
+                var (mRes, usedH2) = masqueProbeTask.Result;
+                if (mRes.Success)
+                {
+                    candidates.Add(new WarpPathCandidate
+                    {
+                        IsMasque = true,
+                        MasqueUseHttp2 = usedH2,
+                        Host = UsqueManager.ReadEndpointHost(UsqueManager.ResolveDefaultConfigPath(), usedH2),
+                        Port = 443,
+                        LatencyMs = Math.Max(1, mRes.LatencyMs),
+                        DownloadMbps = mRes.DownloadMbps,
+                        Location = mRes.Location
+                    });
+                }
+            }
+
+            if (masqueAltTransportTask != null && masqueAltTransportTask.Result.Success)
+            {
+                var altRes = masqueAltTransportTask.Result;
+                candidates.Add(new WarpPathCandidate
+                {
+                    IsMasque = true,
+                    MasqueUseHttp2 = masqueAltIsHttp2,
+                    Host = UsqueManager.ReadEndpointHost(UsqueManager.ResolveDefaultConfigPath(), masqueAltIsHttp2),
+                    Port = 443,
+                    LatencyMs = Math.Max(1, altRes.LatencyMs),
+                    DownloadMbps = altRes.DownloadMbps,
+                    Location = altRes.Location
+                });
+            }
+
+            if (wgScanTask != null)
+            {
+                var endpoints = wgScanTask.Result;
+                if (endpoints.Count > 0)
+                {
+                    var reachableWg = endpoints.Where(x => x.IsReachable).ToList();
+                    var speedVerifiedWg = reachableWg.Where(x => x.DownloadMbps > 0).ToList();
+                    var wgPool = speedVerifiedWg.Count > 0 ? speedVerifiedWg : reachableWg;
+                    foreach (var ep in wgPool)
+                    {
+                        candidates.Add(ep.ToCandidate());
+                    }
+
+                    SetEndpointsDropdownSource(
+                        endpoints,
+                        prevWasMasque ? null : prevHost,
+                        prevWasMasque ? 0 : prevPort
+                    );
+                }
+            }
+
+            var decision = WarpFastestSelector.EvaluateSwitch(currentCandidate, candidates);
+
+            if (decision.Action == WarpSwitchAction.AlreadyFastest)
+            {
+                var active = decision.Target ?? currentCandidate ?? new WarpPathCandidate
+                {
+                    IsMasque = prevWasMasque,
+                    MasqueUseHttp2 = prevMasqueHttp2,
+                    Host = prevHost,
+                    Port = prevWasMasque ? 443 : prevPort,
+                    LatencyMs = prevLatencyMs,
+                    Location = prevLocation
+                };
+
+                if (active.LatencyMs > 0) _activeWarpLatencyMs = active.LatencyMs;
+                if (active.Location != null) _activeWarpLocation = active.Location;
+                UpdateStatusUI();
+
+                SetLocalizedWarpEndpointStatus("FastestAlreadyActive", active, "#34D399");
+                AppLogger.Info($"[WARP] Current path is already optimal: {active.FormatEndpointLabel()} ({BuildCandidateMetricsText(active)})");
+                return;
+            }
+
+            if (decision.Action == WarpSwitchAction.NoneAvailable || decision.Target == null)
+            {
+                UpdateStatusUI();
+                TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")!);
+                TxtWarpEndpointStatus.Text = LocalizationManager.Get("FastestNoWorkingPath", lang);
+                return;
+            }
+
+            var target = decision.Target;
+            _isSwitchingWarp = true;
+            UpdateFastestButtonUI();
+            TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#38BDF8")!);
+            TxtWarpEndpointStatus.Text = LocalizationManager.Get("SwitchingToFastest", lang);
+            TxtStatusDesc.Text = LocalizationManager.Get("SwitchingToFastest", lang);
+
+            AppLogger.Info($"[WARP] Switching live session to faster path: {target.FormatEndpointLabel()} ({BuildCandidateMetricsText(target)})");
+
+            var (switched, restored, switchErr) = await Task.Run(async () =>
+            {
+                WatchdogService.StopWatchdog();
+                _singbox.Stop();
+                _usque.Stop();
+                if (withAdBlock) _adBlock.Stop();
+
+                (bool ok, string? err) = target.IsMasque
+                    ? await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: target.MasqueUseHttp2).ConfigureAwait(false)
+                    : await TryConnectWarpViaWireGuardAsync(withAdBlock, target.Host, target.Port, skipPreflight: true).ConfigureAwait(false);
+
+                if (ok)
+                {
+                    return (Switched: true, Restored: false, Error: (string?)null);
+                }
+
+                AppLogger.Warn($"[WARP] Switch to {target.FormatEndpointLabel()} failed ({err}); restoring previous working path...");
+                if (cts.IsCancellationRequested)
+                {
+                    return (Switched: false, Restored: false, Error: err);
+                }
+
+                (bool rollbackOk, string? rollbackErr) = prevWasMasque
+                    ? await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: prevMasqueHttp2).ConfigureAwait(false)
+                    : await TryConnectWarpViaWireGuardAsync(withAdBlock, prevHost, prevPort, skipPreflight: true).ConfigureAwait(false);
+
+                return (Switched: false, Restored: rollbackOk, Error: rollbackOk ? err : (rollbackErr ?? err));
+            }).ConfigureAwait(true);
+
+            if (switched)
+            {
+                if (!target.IsMasque)
+                {
+                    _settings.WarpEndpointHost = target.Host;
+                    _settings.WarpEndpointPort = target.Port;
+                    _settings.Save();
+                    if (CmbWarpEndpoints.ItemsSource is System.Collections.Generic.List<WarpEndpointItem> currentList)
+                    {
+                        SetEndpointsDropdownSource(currentList, target.Host, target.Port);
+                    }
+                }
+
+                if (target.LatencyMs > 0 && (_activeWarpLatencyMs <= 0 || target.LatencyMs < _activeWarpLatencyMs))
+                {
+                    _activeWarpLatencyMs = target.LatencyMs;
+                }
+                if (_activeWarpLocation == null && target.Location != null)
+                {
+                    _activeWarpLocation = target.Location;
+                }
+
+                WatchdogService.StartWatchdog(_singbox?.OwnedProcess, _usque?.OwnedProcess, _goodbyeDpi?.OwnedProcess);
+                UpdateStatusUI();
+
+                SetLocalizedWarpEndpointStatus("FastestSwitchedSuccess", target, "#34D399");
+            }
+            else if (restored)
+            {
+                if (_activeWarpLatencyMs <= 0 && prevLatencyMs > 0) _activeWarpLatencyMs = prevLatencyMs;
+                WatchdogService.StartWatchdog(_singbox?.OwnedProcess, _usque?.OwnedProcess, _goodbyeDpi?.OwnedProcess);
+                UpdateStatusUI();
+
+                var prevCandidate = new WarpPathCandidate
+                {
+                    IsMasque = prevWasMasque,
+                    MasqueUseHttp2 = prevMasqueHttp2,
+                    Host = prevHost,
+                    Port = prevWasMasque ? 443 : prevPort,
+                    LatencyMs = prevLatencyMs,
+                    Location = prevLocation
+                };
+                SetLocalizedWarpEndpointStatus("FastestSwitchRestoredPrevious", prevCandidate, "#F59E0B");
             }
             else
             {
-                await wgScanTask.ConfigureAwait(true);
-            }
-
-            var endpoints = wgScanTask.Result;
-            var masqueProbe = masqueProbeTask?.Result;
-
-            if (endpoints.Count > 0)
-            {
-                CmbWarpEndpoints.ItemsSource = endpoints;
-                var best = endpoints.FirstOrDefault(x => x.IsReachable);
-                if (best != null)
+                await StopConnectionAsync();
+                if (!string.IsNullOrWhiteSpace(switchErr) && !cts.IsCancellationRequested)
                 {
-                    CmbWarpEndpoints.SelectedItem = best;
-                    _settings.WarpEndpointHost = best.Host;
-                    _settings.WarpEndpointPort = best.Port;
-                    _settings.Save();
-
-                    if (masqueProbe.HasValue && masqueProbe.Value.Result.Success)
-                    {
-                        var mRes = masqueProbe.Value.Result;
-                        string mMetrics = BuildMetricsSummary(mRes.LatencyMs, mRes.DownloadMbps, mRes.Location?.FormatDisplay(_settings.Language));
-                        TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                        TxtWarpEndpointStatus.Text = string.Format(
-                            LocalizationManager.Get("MasqueReadyStatus", _settings.Language),
-                            mMetrics
-                        );
-                    }
-                    else if (masqueProbe.HasValue && !masqueProbe.Value.Result.Success)
-                    {
-                        TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                        TxtWarpEndpointStatus.Text = string.Format(
-                            LocalizationManager.Get("MasqueUnavailableStatus", _settings.Language),
-                            best.Host,
-                            best.Port,
-                            BuildEndpointMetricsText(best)
-                        );
-                    }
-                    else
-                    {
-                        TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                        TxtWarpEndpointStatus.Text = string.Format(
-                            LocalizationManager.Get("PortScanFoundSpeed", _settings.Language),
-                            best.Host,
-                            best.Port,
-                            BuildEndpointMetricsText(best)
-                        );
-                    }
-                }
-                else
-                {
-                    var matchingCurrent = endpoints.FirstOrDefault(x => x.Host == _settings.WarpEndpointHost && x.Port == _settings.WarpEndpointPort)
-                                          ?? endpoints.First();
-                    CmbWarpEndpoints.SelectedItem = matchingCurrent;
-                    if (masqueProbe.HasValue && masqueProbe.Value.Result.Success)
-                    {
-                        var mRes = masqueProbe.Value.Result;
-                        string mMetrics = BuildMetricsSummary(mRes.LatencyMs, mRes.DownloadMbps, mRes.Location?.FormatDisplay(_settings.Language));
-                        TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#34D399")!);
-                        TxtWarpEndpointStatus.Text = string.Format(
-                            LocalizationManager.Get("MasqueReadyStatus", _settings.Language),
-                            mMetrics
-                        );
-                    }
-                    else
-                    {
-                        TxtWarpEndpointStatus.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B")!);
-                        TxtWarpEndpointStatus.Text = LocalizationManager.Get("PortScanNoneFound", _settings.Language);
-                    }
+                    MessageBox.Show(this, switchErr, LocalizationManager.Get("AppName", lang), MessageBoxButton.OK, MessageBoxImage.Warning);
                 }
             }
         }
-        catch { }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"[WARP] Mid-session fastest switch error: {ex.Message}");
+            if (_currentState == VpnState.CONNECTED)
+            {
+                UpdateStatusUI();
+            }
+        }
         finally
         {
-            BtnScanWarpPorts.IsEnabled = true;
-            TxtScanButton.Text = LocalizationManager.Get("BtnScanPorts", _settings.Language);
-            TxtScanIcon.Text = "⚡";
+            _isOptimizingWarp = false;
+            _isSwitchingWarp = false;
+            if (ReferenceEquals(_warpOptimizeCts, cts))
+            {
+                _warpOptimizeCts = null;
+            }
+            cts.Dispose();
+            UpdateFastestButtonUI();
         }
     }
 
@@ -591,7 +1162,7 @@ public partial class MainWindow : Window
 
     private void CardMode_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_currentState == VpnState.CONNECTED || _currentState == VpnState.CONNECTING)
+        if (_currentState == VpnState.CONNECTED || _currentState == VpnState.CONNECTING || _isOptimizingWarp)
         {
             string notice = LocalizationManager.Get("LockNotice", _settings.Language);
             MessageBox.Show(this, notice, LocalizationManager.Get("AppName", _settings.Language), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -607,17 +1178,25 @@ public partial class MainWindow : Window
 
     private async void BtnPower_Click(object sender, RoutedEventArgs e)
     {
+        if (_isSwitchingWarp) return;
+
         if (_currentState == VpnState.DISCONNECTED)
         {
+            if (_isOptimizingWarp)
+            {
+                CancelWarpOptimization();
+                return;
+            }
             await StartConnectionAsync();
         }
         else if (_currentState == VpnState.CONNECTED)
         {
+            CancelWarpOptimization();
             await StopConnectionAsync();
         }
     }
 
-    private async Task StartConnectionAsync()
+    private async Task StartConnectionAsync(WarpPathCandidate? preferredWarpTarget = null)
     {
         _currentState = VpnState.CONNECTING;
         UpdateStatusUI();
@@ -673,7 +1252,7 @@ public partial class MainWindow : Window
 
                 case AppOperationMode.WARP_AND_ADBLOCK:
                 {
-                    var (warpOk, warpErr) = await StartWarpConnectionAsync(_settings.WarpEnableAdBlock);
+                    var (warpOk, warpErr) = await StartWarpConnectionAsync(_settings.WarpEnableAdBlock, preferredWarpTarget);
                     success = warpOk;
                     if (!warpOk) failureReason = warpErr;
                     break;
@@ -796,11 +1375,59 @@ public partial class MainWindow : Window
         UpdateStatusUI();
     }
 
-    private Task<(bool Success, string? ErrorMessage)> StartWarpConnectionAsync(bool withAdBlock)
+    private void ResetActiveWarpState()
+    {
+        _activeWarpLocation = null;
+        _activeWarpProtocolLabel = "";
+        _activeWarpIsMasque = false;
+        _activeWarpMasqueHttp2 = false;
+        _activeWarpEndpointHost = "";
+        _activeWarpEndpointPort = 0;
+        _activeWarpLatencyMs = 0;
+        _lastWarpEndpointStatusKey = null;
+        _lastWarpEndpointStatusCandidate = null;
+    }
+
+    private void CancelWarpOptimization()
+    {
+        try { _warpOptimizeCts?.Cancel(); } catch { }
+    }
+
+    private Task<(bool Success, string? ErrorMessage)> StartWarpConnectionAsync(bool withAdBlock, WarpPathCandidate? preferredTarget = null)
     {
         return Task.Run(async () =>
         {
             string protocol = _settings.WarpProtocol ?? "Auto";
+
+            if (preferredTarget != null)
+            {
+                if (preferredTarget.IsMasque)
+                {
+                    var primaryMasque = await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: preferredTarget.MasqueUseHttp2).ConfigureAwait(false);
+                    if (primaryMasque.Success) return primaryMasque;
+
+                    var altMasque = await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: !preferredTarget.MasqueUseHttp2).ConfigureAwait(false);
+                    if (altMasque.Success) return altMasque;
+
+                    if (string.Equals(protocol, "MASQUE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return (false, LocalizationManager.Get("WarpConnectFailed", _settings.Language));
+                    }
+
+                    return await TryConnectWarpViaWireGuardAsync(withAdBlock).ConfigureAwait(false);
+                }
+                else
+                {
+                    var preferredWg = await TryConnectWarpViaWireGuardAsync(withAdBlock, preferredTarget.Host, preferredTarget.Port, skipPreflight: true).ConfigureAwait(false);
+                    if (preferredWg.Success) return preferredWg;
+
+                    if (string.Equals(protocol, "WireGuard", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return (false, LocalizationManager.Get("WarpConnectFailed", _settings.Language));
+                    }
+                    // Fall through to standard MASQUE path in Auto mode
+                }
+            }
 
             if (string.Equals(protocol, "WireGuard", StringComparison.OrdinalIgnoreCase))
             {
@@ -838,6 +1465,11 @@ public partial class MainWindow : Window
 
             _activeWarpLocation = verify.Location;
             _activeWarpProtocolLabel = useHttp2 ? "MASQUE HTTP/2" : "MASQUE HTTP/3";
+            _activeWarpIsMasque = true;
+            _activeWarpMasqueHttp2 = useHttp2;
+            _activeWarpEndpointHost = _usque.EndpointHost;
+            _activeWarpEndpointPort = 443;
+            _activeWarpLatencyMs = verify.LatencyMs;
 
             var (ok, err) = await FinalizeWarpTunnelAsync(
                 withAdBlock: withAdBlock,
@@ -848,37 +1480,51 @@ public partial class MainWindow : Window
             if (!ok)
             {
                 _usque.Stop();
-                _activeWarpLocation = null;
-                _activeWarpProtocolLabel = "";
+                ResetActiveWarpState();
             }
             return (ok, err);
         }
         catch (Exception ex)
         {
             _usque.Stop();
-            _activeWarpLocation = null;
-            _activeWarpProtocolLabel = "";
+            ResetActiveWarpState();
             return (false, ex.Message);
         }
     }
 
-    private async Task<(bool Success, string? ErrorMessage)> TryConnectWarpViaWireGuardAsync(bool withAdBlock)
+    private async Task<(bool Success, string? ErrorMessage)> TryConnectWarpViaWireGuardAsync(
+        bool withAdBlock,
+        string? endpointHostOverride = null,
+        int? endpointPortOverride = null,
+        bool skipPreflight = false)
     {
         try
         {
-            var warpConfig = await WarpManager.GetOrRegisterConfigAsync(_settings.WarpEndpointHost, _settings.WarpEndpointPort, _baseDir).ConfigureAwait(false);
-            warpConfig.EndpointHost = _settings.WarpEndpointHost;
-            warpConfig.EndpointPort = _settings.WarpEndpointPort;
+            string targetHost = !string.IsNullOrWhiteSpace(endpointHostOverride) ? endpointHostOverride : _settings.WarpEndpointHost;
+            int targetPort = (endpointPortOverride.HasValue && endpointPortOverride.Value > 0) ? endpointPortOverride.Value : _settings.WarpEndpointPort;
 
-            var preflight = await _singbox.VerifyWarpEndpointConnectivityAsync(_baseDir, warpConfig, timeoutMs: 5500, measureSpeed: false).ConfigureAwait(false);
-            if (!preflight.Success)
+            var warpConfig = await WarpManager.GetOrRegisterConfigAsync(targetHost, targetPort, _baseDir).ConfigureAwait(false);
+            warpConfig.EndpointHost = targetHost;
+            warpConfig.EndpointPort = targetPort;
+
+            WarpConnectivityResult? preflight = null;
+            if (!skipPreflight)
             {
-                AppLogger.Warn($"[WARP] Endpoint preflight check failed for {warpConfig.EndpointHost}:{warpConfig.EndpointPort}: {preflight.ErrorMessage}");
-                return (false, LocalizationManager.Get("WarpConnectFailed", _settings.Language));
+                preflight = await _singbox.VerifyWarpEndpointConnectivityAsync(_baseDir, warpConfig, timeoutMs: 5500, measureSpeed: false).ConfigureAwait(false);
+                if (!preflight.Success)
+                {
+                    AppLogger.Warn($"[WARP] Endpoint preflight check failed for {warpConfig.EndpointHost}:{warpConfig.EndpointPort}: {preflight.ErrorMessage}");
+                    return (false, LocalizationManager.Get("WarpConnectFailed", _settings.Language));
+                }
             }
 
-            _activeWarpLocation = preflight.Location;
+            _activeWarpLocation = preflight?.Location;
             _activeWarpProtocolLabel = "WireGuard";
+            _activeWarpIsMasque = false;
+            _activeWarpMasqueHttp2 = false;
+            _activeWarpEndpointHost = warpConfig.EndpointHost;
+            _activeWarpEndpointPort = warpConfig.EndpointPort;
+            _activeWarpLatencyMs = preflight?.LatencyMs ?? 0;
 
             var (ok, err) = await FinalizeWarpTunnelAsync(
                 withAdBlock: withAdBlock,
@@ -888,15 +1534,13 @@ public partial class MainWindow : Window
 
             if (!ok)
             {
-                _activeWarpLocation = null;
-                _activeWarpProtocolLabel = "";
+                ResetActiveWarpState();
             }
             return (ok, err);
         }
         catch (Exception ex)
         {
-            _activeWarpLocation = null;
-            _activeWarpProtocolLabel = "";
+            ResetActiveWarpState();
             return (false, ex.Message);
         }
     }
@@ -938,6 +1582,10 @@ public partial class MainWindow : Window
         }
 
         _activeWarpLocation ??= liveCheck.Location;
+        if (liveCheck.LatencyMs > 0 && (_activeWarpLatencyMs <= 0 || liveCheck.LatencyMs < _activeWarpLatencyMs))
+        {
+            _activeWarpLatencyMs = liveCheck.LatencyMs;
+        }
         if (_activeWarpLocation != null)
         {
             AppLogger.Info($"[WARP] Connected via {_activeWarpLocation.FormatDisplay(_settings.Language)} ({_activeWarpProtocolLabel})");
@@ -965,12 +1613,12 @@ public partial class MainWindow : Window
 
     private async Task StopConnectionAsync()
     {
+        CancelWarpOptimization();
         _currentState = VpnState.DISCONNECTING;
         UpdateStatusUI();
 
         _statsTimer?.Stop();
-        _activeWarpLocation = null;
-        _activeWarpProtocolLabel = "";
+        ResetActiveWarpState();
         WatchdogService.StopWatchdog();
         await Task.Run(() =>
         {
@@ -1192,9 +1840,9 @@ public partial class MainWindow : Window
     {
         if (Interlocked.Exchange(ref _isExiting, 1) == 1) return;
 
+        CancelWarpOptimization();
         try { _statsTimer?.Stop(); } catch { }
-        _activeWarpLocation = null;
-        _activeWarpProtocolLabel = "";
+        ResetActiveWarpState();
 
         try
         {
@@ -1233,7 +1881,7 @@ public partial class MainWindow : Window
                 Dispatcher.BeginInvoke(() =>
                 {
                     TxtLogs.AppendText(line + Environment.NewLine);
-                    ScrollLogs.ScrollToEnd();
+                    TxtLogs.ScrollToEnd();
                 });
             }
         };
@@ -1243,7 +1891,11 @@ public partial class MainWindow : Window
     {
         TxtLogs.Text = AppLogger.GetAllLogs();
         LogsOverlay.Visibility = Visibility.Visible;
-        ScrollLogs.ScrollToEnd();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            TxtLogs.CaretIndex = TxtLogs.Text.Length;
+            TxtLogs.ScrollToEnd();
+        });
     }
 
     private void BtnCloseLogs_Click(object sender, MouseButtonEventArgs e)

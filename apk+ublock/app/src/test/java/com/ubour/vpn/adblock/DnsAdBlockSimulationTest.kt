@@ -207,4 +207,41 @@ class DnsAdBlockSimulationTest {
         assertEquals(0x6B.toByte(), cached[1])
         assertEquals(34.toByte(), cached[cached.size - 1])
     }
+
+    @Test
+    fun testServFailFastResponseGeneration() {
+        val query = buildDnsQuery("timeout.example.com")
+        query[0] = 0x33.toByte()
+        query[1] = 0x44.toByte()
+        val servFail = dnsServer.createServFailResponse(query)
+        assertNotNull(servFail)
+        assertEquals(0x33.toByte(), servFail!![0])
+        assertEquals(0x44.toByte(), servFail[1])
+        val rcode = servFail[3].toInt() and 0x0F
+        assertEquals("Expected RCODE=2 (SERVFAIL)", 2, rcode)
+    }
+
+    @Test
+    fun testIpv6NoDataResponseWhenBlockIpv6QueriesEnabled() {
+        val aaaaQuery = buildDnsQuery("messenger.com")
+        // Set QTYPE = 28 (AAAA)
+        aaaaQuery[aaaaQuery.size - 4] = 0x00.toByte()
+        aaaaQuery[aaaaQuery.size - 3] = 28.toByte()
+
+        dnsServer.setBlockIpv6Queries(false)
+        assertNull(dnsServer.resolveIpv6NoDataResponse(aaaaQuery))
+
+        dnsServer.setBlockIpv6Queries(true)
+        val noData = dnsServer.resolveIpv6NoDataResponse(aaaaQuery)
+        assertNotNull("Expected immediate NODATA response for AAAA query when blockIpv6Queries=true", noData)
+        val rcode = noData!![3].toInt() and 0x0F
+        val anCount = ((noData[6].toInt() and 0xFF) shl 8) or (noData[7].toInt() and 0xFF)
+        assertEquals("Expected RCODE=0 (NOERROR)", 0, rcode)
+        assertEquals("Expected ANCOUNT=0 (NODATA)", 0, anCount)
+
+        // Type A (1) query must not be intercepted by resolveIpv6NoDataResponse
+        val aQuery = buildDnsQuery("messenger.com")
+        assertNull(dnsServer.resolveIpv6NoDataResponse(aQuery))
+        dnsServer.setBlockIpv6Queries(false)
+    }
 }

@@ -9,10 +9,10 @@ public class AppSettings
     public string Language { get; set; } = "ar"; // "ar" or "en"
     public string Theme { get; set; } = "dark"; // "dark" or "light"
     public AppOperationMode SelectedMode { get; set; } = AppOperationMode.VPN_ONLY;
-    public string SelectedDns { get; set; } = "8.8.8.8";
+    public string SelectedDns { get; set; } = "1.1.1.1";
     public string CustomVlessUrl { get; set; } = "";
     public bool EnableAdBlock { get; set; } = true;
-    public string DpiMode { get; set; } = "Stable"; // "Stable" (-1), "Medium" (-5), "Aggressive" (-9)
+    public string DpiMode { get; set; } = "Medium"; // "Stable" (-1), "Medium" (-5), "Aggressive" (-9)
     public bool WarpEnableAdBlock { get; set; } = true;
     public string WarpProtocol { get; set; } = "Auto"; // "Auto" (MASQUE -> WireGuard), "MASQUE", "WireGuard"
     public string WarpEndpointHost { get; set; } = "162.159.195.1";

@@ -40,6 +40,10 @@ public class SingboxManagerTests
         Assert.Contains("auto_detect_interface", json);
         Assert.Contains("tun-in", json);
         Assert.Contains("engage.cloudflareclient.com", json);
+        Assert.Contains("usque.exe", json);
+        Assert.Contains("162.159.195.1/32", json);
+        Assert.True(json.IndexOf("162.159.195.1/32", StringComparison.Ordinal) < json.IndexOf("Ubour.exe", StringComparison.Ordinal),
+            "WireGuard candidate UDP bypass must precede the Ubour.exe tunnel route rule.");
         Assert.Contains("dns-filter", json);
         Assert.Contains("mixed-in", json);
 
@@ -116,6 +120,11 @@ public class SingboxManagerTests
         handleLog.Invoke(manager, new object[] { bindFailure, true });
         Assert.Equal(bindFailure, manager.WarpStartupError);
         Assert.False(manager.VerifyTunRunning(timeoutMs: 100));
+
+        // Verify ANSI escape sequences are stripped cleanly before logging/storing errors
+        var manager2 = new SingboxManager();
+        handleLog.Invoke(manager2, new object[] { "\x1B[31mFATAL\x1B[0m[0001] inbound/tun[tun-in]: failed to open wintun", true });
+        Assert.Equal("FATAL[0001] inbound/tun[tun-in]: failed to open wintun", manager2.WarpStartupError);
     }
 
     [Fact(Skip = "This legacy test starts a live WARP process and changes the Windows proxy. Use the offline generated-config validation instead.")]
@@ -397,6 +406,10 @@ public class SingboxManagerTests
             Assert.Contains("\"type\": \"socks\"", json);
             Assert.Contains("usque.exe", json);
             Assert.Contains("162.159.198.0/24", json);
+            Assert.Contains("162.159.195.1/32", json);
+            Assert.Contains("188.114.97.1/32", json);
+            Assert.True(json.IndexOf("162.159.195.1/32", StringComparison.Ordinal) < json.IndexOf("Ubour.exe", StringComparison.Ordinal),
+                "WireGuard candidate UDP bypass must precede the Ubour.exe tunnel route rule.");
             Assert.Contains("hijack-dns", json);
             if (enableAdBlock)
             {

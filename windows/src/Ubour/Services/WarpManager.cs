@@ -65,12 +65,27 @@ public class WarpEndpointItem
     public string Host { get; set; } = "162.159.195.1";
     public int Port { get; set; } = 4500;
     public long LatencyMs { get; set; } = 0;
+    public long TunnelLatencyMs { get; set; } = 0;
     public double DownloadMbps { get; set; } = 0;
     public bool IsReachable { get; set; } = false;
     public bool WasScanned { get; set; } = false;
     public string LocationName { get; set; } = "";
     public string ColoCode { get; set; } = "";
+    public WarpLocationInfo? LocationInfo { get; set; }
     public string Note { get; set; } = "";
+
+    public long EffectiveLatencyMs => TunnelLatencyMs > 0 ? TunnelLatencyMs : LatencyMs;
+
+    public WarpPathCandidate ToCandidate() => new()
+    {
+        IsMasque = false,
+        MasqueUseHttp2 = false,
+        Host = Host,
+        Port = Port,
+        LatencyMs = EffectiveLatencyMs,
+        DownloadMbps = DownloadMbps,
+        Location = LocationInfo
+    };
 
     public string DisplayText
     {
@@ -346,12 +361,15 @@ public static class WarpManager
     public static async Task<List<WarpEndpointItem>> ScanEndpointsAsync(
         string? baseDir,
         string lang = "ar",
-        Func<WarpConfig, WarpEndpointItem, Task<(double DownloadMbps, WarpLocationInfo? Location)>>? speedAndLocationProbe = null)
+        Func<WarpConfig, WarpEndpointItem, Task<(double DownloadMbps, WarpLocationInfo? Location)>>? speedAndLocationProbe = null,
+        string? excludeSpeedProbeHost = null,
+        int excludeSpeedProbePort = 0,
+        CancellationToken cancellationToken = default)
     {
         WarpConfig? config = null;
         try
         {
-            config = await GetOrRegisterConfigAsync(baseDir: baseDir);
+            config = await GetOrRegisterConfigAsync(baseDir: baseDir).ConfigureAwait(false);
         }
         catch { }
 
@@ -392,12 +410,12 @@ public static class WarpManager
         var reachable = new ConcurrentBag<WarpEndpointItem>();
         var probedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        await ProbeCandidateBatchAsync(priorityPairs, config, reachable, probedSet).ConfigureAwait(false);
+        await ProbeCandidateBatchAsync(priorityPairs, config, reachable, probedSet, cancellationToken).ConfigureAwait(false);
 
-        if (reachable.Count < 14 && secondaryPorts.Count > 0)
+        if (!cancellationToken.IsCancellationRequested && reachable.Count < 14 && secondaryPorts.Count > 0)
         {
             var secondaryPairs = BuildPortInterleavedPairs(CandidateIps, secondaryPorts);
-            await ProbeCandidateBatchAsync(secondaryPairs, config, reachable, probedSet).ConfigureAwait(false);
+            await ProbeCandidateBatchAsync(secondaryPairs, config, reachable, probedSet, cancellationToken).ConfigureAwait(false);
         }
 
         var sortedReachable = reachable
@@ -405,41 +423,63 @@ public static class WarpManager
             .ThenBy(e => e.Port == 4500 ? 0 : 1)
             .ToList();
 
-        // Measure real download throughput & edge location on top responding endpoints
-        if (sortedReachable.Count > 0)
+        // Measure real download throughput, warm tunnel RTT & edge location on top responding endpoints
+        if (!cancellationToken.IsCancellationRequested && sortedReachable.Count > 0)
         {
-            var probeFunc = speedAndLocationProbe ?? (async (cfg, item) =>
-            {
-                using var sb = new SingboxManager();
-                var res = await sb.VerifyWarpEndpointConnectivityAsync(
-                    baseDir ?? AppDomain.CurrentDomain.BaseDirectory,
-                    new WarpConfig
-                    {
-                        PrivateKey = cfg.PrivateKey,
-                        PublicKey = cfg.PublicKey,
-                        PeerPublicKey = cfg.PeerPublicKey,
-                        LocalIpv4 = cfg.LocalIpv4,
-                        LocalIpv6 = cfg.LocalIpv6,
-                        EndpointHost = item.Host,
-                        EndpointPort = item.Port,
-                        Reserved = cfg.Reserved
-                    },
-                    timeoutMs: 5000,
-                    measureSpeed: true).ConfigureAwait(false);
+            var probeTargets = sortedReachable
+                .Where(e => string.IsNullOrWhiteSpace(excludeSpeedProbeHost) ||
+                            excludeSpeedProbePort <= 0 ||
+                            e.Port != excludeSpeedProbePort ||
+                            !string.Equals(e.Host, excludeSpeedProbeHost, StringComparison.OrdinalIgnoreCase))
+                .Take(3)
+                .ToList();
 
-                return res.Success ? (res.DownloadMbps, res.Location) : (0d, null);
-            });
-
-            foreach (var item in sortedReachable.Take(3))
+            foreach (var item in probeTargets)
             {
+                if (cancellationToken.IsCancellationRequested) break;
                 try
                 {
-                    var (mbps, location) = await probeFunc(config, item).ConfigureAwait(false);
-                    if (mbps > 0) item.DownloadMbps = mbps;
-                    if (location != null)
+                    if (speedAndLocationProbe != null)
                     {
-                        item.ColoCode = location.ColoCode;
-                        item.LocationName = location.FormatDisplay(lang);
+                        var (mbps, location) = await speedAndLocationProbe(config, item).ConfigureAwait(false);
+                        if (mbps > 0) item.DownloadMbps = mbps;
+                        if (location != null)
+                        {
+                            item.LocationInfo = location;
+                            item.ColoCode = location.ColoCode;
+                            item.LocationName = location.FormatDisplay(lang);
+                        }
+                    }
+                    else
+                    {
+                        using var sb = new SingboxManager();
+                        var res = await sb.VerifyWarpEndpointConnectivityAsync(
+                            baseDir ?? AppDomain.CurrentDomain.BaseDirectory,
+                            new WarpConfig
+                            {
+                                PrivateKey = config.PrivateKey,
+                                PublicKey = config.PublicKey,
+                                PeerPublicKey = config.PeerPublicKey,
+                                LocalIpv4 = config.LocalIpv4,
+                                LocalIpv6 = config.LocalIpv6,
+                                EndpointHost = item.Host,
+                                EndpointPort = item.Port,
+                                Reserved = config.Reserved
+                            },
+                            timeoutMs: 5000,
+                            measureSpeed: true).ConfigureAwait(false);
+
+                        if (res.Success)
+                        {
+                            if (res.LatencyMs > 0) item.TunnelLatencyMs = res.LatencyMs;
+                            if (res.DownloadMbps > 0) item.DownloadMbps = res.DownloadMbps;
+                            if (res.Location != null)
+                            {
+                                item.LocationInfo = res.Location;
+                                item.ColoCode = res.Location.ColoCode;
+                                item.LocationName = res.Location.FormatDisplay(lang);
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -447,7 +487,8 @@ public static class WarpManager
 
             sortedReachable = sortedReachable
                 .OrderByDescending(e => e.DownloadMbps > 0 ? 1 : 0)
-                .ThenBy(e => e.LatencyMs)
+                .ThenByDescending(e => WarpFastestSelector.ComputeQualityScore(e.ToCandidate()))
+                .ThenBy(e => e.EffectiveLatencyMs)
                 .ThenByDescending(e => e.DownloadMbps)
                 .ToList();
         }
@@ -506,22 +547,35 @@ public static class WarpManager
         IEnumerable<(string Host, int Port)> pairs,
         WarpConfig config,
         ConcurrentBag<WarpEndpointItem> reachable,
-        HashSet<string> probedSet)
+        HashSet<string> probedSet,
+        CancellationToken cancellationToken = default)
     {
         using var semaphore = new SemaphoreSlim(8);
         var tasks = new List<Task>();
 
         foreach (var pair in pairs)
         {
+            if (cancellationToken.IsCancellationRequested) break;
             probedSet.Add($"{pair.Host}:{pair.Port}");
-            await semaphore.WaitAsync().ConfigureAwait(false);
-            await Task.Delay(25).ConfigureAwait(false);
+            bool acquired = false;
+            try
+            {
+                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+                acquired = true;
+                await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (acquired) semaphore.Release();
+                break;
+            }
 
             var current = pair;
             tasks.Add(Task.Run(async () =>
             {
                 try
                 {
+                    if (cancellationToken.IsCancellationRequested) return;
                     var (ok, rttMs) = await ProbeWireGuardEndpointAsync(current.Host, current.Port, config, timeoutMs: 550).ConfigureAwait(false);
                     if (ok)
                     {

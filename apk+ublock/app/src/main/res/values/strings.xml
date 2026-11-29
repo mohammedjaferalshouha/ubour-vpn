@@ -17,6 +17,8 @@
 
     <string name="status_desc_off">اضغط الزر لبدء تشغيل الخدمة الآمنة ومنع الإعلانات</string>
     <string name="status_desc_on">الحماية وتجاوز الحجب نشطان الآن بأعلى كفاءة</string>
+    <string name="status_desc_on_adblock_only">درع منع الإعلانات والتتبع نشط الآن دون تشغيل تجاوز الحجب</string>
+    <string name="status_desc_on_vpn_only">تجاوز الحجب المباشر نشط الآن بدون درع منع الإعلانات</string>
 
     <string name="btn_connect">تشغيل الخدمة</string>
     <string name="btn_disconnect">قطع الاتصال</string>
@@ -85,9 +87,9 @@
     <string name="btn_cancel">إلغاء</string>
 
     <string name="settings_vless_title">خادم مخصص (VLESS Reality)</string>
-    <string name="settings_vless_desc">إضافة رابط خادم vless:// مخصص لأقصى درجات التخفي</string>
+    <string name="settings_vless_desc">إضافة رابط خادم \u2066vless://\u200E\u2069 مخصص لأقصى درجات التخفي</string>
     <string name="btn_vless_config">إعداد الخادم المخصص</string>
-    <string name="dialog_vless_title">أدخل رابط الخادم المخصص (vless://)</string>
+    <string name="dialog_vless_title">أدخل رابط الخادم المخصص (\u2066vless://\u200E\u2069)</string>
     <string name="vless_hint">vless://uuid@host:port?security=reality&amp;sni=...</string>
 
     <string name="vpn_permission_required">يلزم منح صلاحية VPN لبدء الاتصال</string>
@@ -101,10 +103,10 @@
 
     <string name="warp_endpoint_card_title">منافذ ونقاط اتصال نفق كلاود فلير</string>
     <string name="warp_summary_auto_default">الوضع التلقائي الذكي: يفحص ويختار أفضل منفذ تلقائياً</string>
-    <string name="warp_summary_auto_last">الوضع التلقائي الذكي (آخر منفذ ناجح: %1$s)</string>
-    <string name="warp_summary_auto_connected">متصل تلقائياً عبر المنفذ: %1$s</string>
-    <string name="warp_summary_manual">الوضع اليدوي الثابت: %1$s</string>
-    <string name="warp_summary_manual_connected">متصل يدوياً عبر المنفذ: %1$s</string>
+    <string name="warp_summary_auto_last">الوضع التلقائي الذكي\nآخر منفذ ناجح: \u2066%1$s\u200E\u2069</string>
+    <string name="warp_summary_auto_connected">متصل تلقائياً عبر المنفذ: \u2066%1$s\u200E\u2069</string>
+    <string name="warp_summary_manual">الوضع اليدوي الثابت: \u2066%1$s\u200E\u2069</string>
+    <string name="warp_summary_manual_connected">متصل يدوياً عبر المنفذ: \u2066%1$s\u200E\u2069</string>
     <string name="btn_manage_warp_endpoints">فحص واختيار المنافذ</string>
 
     <string name="dialog_warp_endpoints_title">فحص وإدارة منافذ نفق كلاود فلير</string>
@@ -119,10 +121,44 @@
     <string name="endpoint_state_untested">لم يُفحص</string>
     <string name="endpoint_state_testing">جاري الفحص...</string>
     <string name="endpoint_state_working">يعمل • %1$d ملي ثانية</string>
+    <string name="endpoint_state_working_location">يعمل • %1$d ملي ثانية • %2$s</string>
     <string name="endpoint_state_working_speed">يعمل • %1$d ملي ثانية • %2$s ميجابت/ث</string>
+    <string name="endpoint_state_working_speed_location">يعمل • %1$d ملي ثانية • %2$s ميجابت/ث • %3$s</string>
     <string name="endpoint_state_failed">لا يستجيب</string>
+    <string name="btn_test_single">فحص</string>
+    <string name="btn_testing_single">يفحص...</string>
     <string name="btn_measure_speed">قياس السرعة</string>
     <string name="btn_measuring_speed">جاري القياس...</string>
     <string name="warp_selection_saved_reconnect">تم حفظ الاختيار؛ أعد تشغيل الاتصال لتطبيقه فوراً</string>
     <string name="warp_scan_error">تعذر بدء الفحص، تحقق من اتصالك بالإنترنت</string>
+
+    <string name="status_desc_on_warp_location">الحماية نشطة • متصل عبر خادم: %1$s</string>
+    <string name="status_desc_on_warp_location_latency">الحماية نشطة • متصل عبر خادم: %1$s (%2$d ملي ثانية)</string>
+    <string name="status_connected_warp_location">متصل: نفق كلاود فلير (%1$s) + درع الإعلانات نشط</string>
+    <string name="warp_summary_auto_connected_location">متصل تلقائياً عبر المنفذ: \u2066%1$s\u200E\u2069 • الموقع: %2$s</string>
+    <string name="warp_summary_manual_connected_location">متصل يدوياً عبر المنفذ: \u2066%1$s\u200E\u2069 • الموقع: %2$s</string>
+    <string name="warp_summary_auto_last_location">الوضع التلقائي الذكي\nالمنفذ الجاهز: \u2066%1$s\u200E\u2069 • %2$s</string>
+    <string name="warp_summary_manual_location">الوضع اليدوي الثابت: \u2066%1$s\u200E\u2069 • الموقع: %2$s</string>
+    <string name="warp_summary_background_scanning">جاري فحص المنافذ في الخلفية (%1$d من %2$d — العاملة: %3$d)...</string>
+    <string name="warp_scan_completed_summary">اكتمل الفحص: %1$d منفذ عامل من أصل %2$d (مرتبة حسب الأسرع استجابة)</string>
+
+    <string name="notification_alert_channel_name">تنبيهات انقطاع نفق كلاود فلير</string>
+    <string name="notification_alert_channel_desc">إشعار فوري عند انقطاع أو فقدان الاتصال بنفق كلاود فلير</string>
+    <string name="warp_disconnect_notif_title">انقطع الاتصال بنفق كلاود فلير</string>
+    <string name="btn_reconnect_warp">إعادة الاتصال</string>
+
+    <string name="btn_fastest_warp">⚡ الاتصال بالمنفذ الأسرع</string>
+    <string name="btn_fastest_warp_scanning">جاري البحث عن المنفذ الأسرع...</string>
+    <string name="btn_fastest_warp_scanning_progress">جاري فحص المنافذ الأسرع (%1$d/%2$d)...</string>
+    <string name="status_optimizing_warp">جاري فحص المنافذ والانتقال إلى المنفذ الأسرع...</string>
+    <string name="status_connecting_warp_scan_progress">جاري فحص عينة المنافذ المتنوعة لاختيار الأسرع (%1$d من %2$d)...</string>
+    <string name="warp_fastest_switched_notice">تم الانتقال إلى المنفذ الأسرع: %1$s (%2$d ملي ثانية)</string>
+    <string name="warp_fastest_already_notice">أنت متصل بالمنفذ الأسرع حالياً: %1$s (%2$d ملي ثانية)</string>
+
+    <string name="battery_prompt_title">استثناء التطبيق من قيود البطارية</string>
+    <string name="battery_prompt_message">لضمان استمرار اتصال نفق كلاود فلير ودرع منع الإعلانات دون انقطاع عند إطفاء الشاشة، يُرجى الموافقة على استثناء تطبيق عبور من تحسين البطارية.</string>
+    <string name="battery_prompt_approve">موافقة</string>
+    <string name="battery_prompt_ignore">تجاهل</string>
+    <string name="battery_prompt_dont_show_again">عدم الإظهار مرة أخرى</string>
+    <string name="warp_endpoint_active_badge">%1$s • متصل حالياً ✓</string>
 </resources>

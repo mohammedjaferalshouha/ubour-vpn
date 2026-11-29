@@ -88,6 +88,11 @@ class CountryManagerTest {
         // First parallel batch of 8 must include all 7 Cloudflare Anycast IPv4 prefixes
         val firstBatchHosts = pool.take(8).map { it.first }.toSet()
         assertTrue(firstBatchHosts.containsAll(WarpManager.CANDIDATE_IPS))
+
+        // First diverse sample batch of 10 must cover at least 7 distinct UDP ports
+        val firstSamplePorts = pool.take(WarpManager.DIVERSE_SAMPLE_BATCH_SIZE).map { it.second }.toSet()
+        assertTrue(firstSamplePorts.size >= 7)
+        assertTrue(firstSamplePorts.containsAll(listOf(4500, 2408, 854, 500, 890, 1701, 51820)))
     }
 
     @Test
@@ -131,5 +136,66 @@ class CountryManagerTest {
         assertTrue(WarpManager.getPortNoteArabic(2408).isNotBlank())
         assertTrue(WarpManager.getPortNoteArabic(51820).isNotBlank())
         assertTrue(WarpManager.getPortNoteArabic(9999).isNotBlank())
+    }
+
+    @Test
+    fun testResolveLocationFromTrace() {
+        val ammanTrace = """
+            fl=644f12
+            h=1.1.1.1
+            ip=104.28.1.1
+            colo=AMM
+            loc=JO
+            warp=on
+        """.trimIndent()
+        val ammanLoc = WarpManager.resolveLocationFromTrace(ammanTrace)
+        assertNotNull(ammanLoc)
+        assertEquals("AMM", ammanLoc!!.coloCode)
+        assertEquals("عمّان، الأردن", ammanLoc.formatDisplayArabic())
+
+        val fraTrace = "colo=FRA\nloc=DE\nwarp=on"
+        assertEquals("فرانكفورت، ألمانيا", WarpManager.resolveLocationFromTrace(fraTrace)?.formatDisplayArabic())
+
+        val parisTrace = "colo=CDG\nloc=FR\nwarp=on"
+        assertEquals("باريس، فرنسا", WarpManager.resolveLocationFromTrace(parisTrace)?.formatDisplayArabic())
+
+        val londonTrace = "colo=LHR\nloc=GB\nwarp=on"
+        assertEquals("لندن، بريطانيا", WarpManager.resolveLocationFromTrace(londonTrace)?.formatDisplayArabic())
+
+        val nyTrace = "colo=JFK\nloc=US\nwarp=on"
+        assertEquals("نيويورك، أمريكا", WarpManager.resolveLocationFromTrace(nyTrace)?.formatDisplayArabic())
+
+        val kuwaitTrace = "colo=KWI\nloc=KW\nwarp=on"
+        assertEquals("الكويت", WarpManager.resolveLocationFromTrace(kuwaitTrace)?.formatDisplayArabic())
+
+        val fallbackCountryTrace = "colo=XYZ\nloc=JO\nwarp=on"
+        assertEquals("الأردن", WarpManager.resolveLocationFromTrace(fallbackCountryTrace)?.formatDisplayArabic())
+
+        assertNull(WarpManager.resolveLocationFromTrace(""))
+        assertNull(WarpManager.resolveLocationFromTrace("warp=on"))
+    }
+
+    @Test
+    fun testSortEndpointsListWorkingFirstAscendingByLatencyAndFailedAtBottom() {
+        val list = mutableListOf(
+            WarpEndpointStatus("162.159.195.1", 2408, "note", checkState = EndpointCheckState.FAILED, latencyMs = -1L),
+            WarpEndpointStatus("162.159.195.1", 4500, "note", checkState = EndpointCheckState.WORKING, latencyMs = 190L),
+            WarpEndpointStatus("188.114.96.1", 854, "note", checkState = EndpointCheckState.UNTESTED, latencyMs = -1L),
+            WarpEndpointStatus("188.114.97.1", 4500, "note", checkState = EndpointCheckState.WORKING, latencyMs = 52L),
+            WarpEndpointStatus("188.114.98.1", 4500, "note", checkState = EndpointCheckState.TESTING, latencyMs = -1L),
+            WarpEndpointStatus("188.114.99.1", 4500, "note", checkState = EndpointCheckState.WORKING, latencyMs = 88L)
+        )
+
+        WarpManager.sortEndpointsList(list)
+
+        assertEquals("188.114.97.1:4500", list[0].key)
+        assertEquals(52L, list[0].latencyMs)
+        assertEquals("188.114.99.1:4500", list[1].key)
+        assertEquals(88L, list[1].latencyMs)
+        assertEquals("162.159.195.1:4500", list[2].key)
+        assertEquals(190L, list[2].latencyMs)
+        assertEquals(EndpointCheckState.TESTING, list[3].checkState)
+        assertEquals(EndpointCheckState.UNTESTED, list[4].checkState)
+        assertEquals(EndpointCheckState.FAILED, list[5].checkState)
     }
 }

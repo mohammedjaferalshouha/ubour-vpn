@@ -100,13 +100,44 @@ class VpnStateManagerTest {
     fun testActiveWarpEndpointAndRecoveryResetOnDisconnect() {
         VpnStateManager.updateState(VpnState.CONNECTED)
         VpnStateManager.setActiveWarpEndpoint("162.159.195.1:4500")
+        VpnStateManager.setActiveWarpLocation("عمّان، الأردن")
+        VpnStateManager.setActiveWarpLatencyMs(58L)
         VpnStateManager.setRecoveringWarp(true)
 
         assertEquals("162.159.195.1:4500", VpnStateManager.activeWarpEndpoint.value)
+        assertEquals("عمّان، الأردن", VpnStateManager.activeWarpLocation.value)
+        assertEquals(58L, VpnStateManager.activeWarpLatencyMs.value)
         assertTrue(VpnStateManager.isRecoveringWarp.value)
 
         VpnStateManager.updateState(VpnState.DISCONNECTED)
         assertNull(VpnStateManager.activeWarpEndpoint.value)
+        assertNull(VpnStateManager.activeWarpLocation.value)
+        assertEquals(-1L, VpnStateManager.activeWarpLatencyMs.value)
         assertFalse(VpnStateManager.isRecoveringWarp.value)
+    }
+
+    @Test
+    fun testOptimizingWarpProgressAndStatusNoticeLifecycle() {
+        VpnStateManager.updateState(VpnState.CONNECTING)
+        VpnStateManager.setWarpProbeProgress(4 to 10)
+        assertEquals(4 to 10, VpnStateManager.warpProbeProgress.value)
+
+        VpnStateManager.updateState(VpnState.CONNECTED)
+        assertNull(VpnStateManager.warpProbeProgress.value)
+
+        VpnStateManager.setOptimizingWarp(true)
+        VpnStateManager.setWarpProbeProgress(7 to 10)
+        VpnStateManager.reportStatusNotice("Fastest port connected")
+
+        assertTrue(VpnStateManager.isOptimizingWarp.value)
+        assertEquals(7 to 10, VpnStateManager.warpProbeProgress.value)
+        assertEquals("Fastest port connected", VpnStateManager.statusNoticeMessage.value)
+
+        VpnStateManager.clearStatusNotice()
+        assertNull(VpnStateManager.statusNoticeMessage.value)
+
+        VpnStateManager.updateState(VpnState.DISCONNECTED)
+        assertFalse(VpnStateManager.isOptimizingWarp.value)
+        assertNull(VpnStateManager.warpProbeProgress.value)
     }
 }

@@ -21,6 +21,16 @@ public class LocalizationAndSettingsTests
     [InlineData("DpiStrength")]
     [InlineData("WarpEndpointLabel")]
     [InlineData("BtnScanPorts")]
+    [InlineData("BtnConnectFastest")]
+    [InlineData("BtnSwitchFastest")]
+    [InlineData("SearchingFastest")]
+    [InlineData("SwitchingToFastest")]
+    [InlineData("ScanningCurrentAndAlternatives")]
+    [InlineData("FastestAlreadyActive")]
+    [InlineData("FastestSwitchedSuccess")]
+    [InlineData("FastestConnectedSuccess")]
+    [InlineData("FastestSwitchRestoredPrevious")]
+    [InlineData("FastestNoWorkingPath")]
     [InlineData("ScanningPorts")]
     [InlineData("ScanningPortsReal")]
     [InlineData("PortScanFound")]
@@ -75,6 +85,7 @@ public class LocalizationAndSettingsTests
         Assert.Equal("188.114.97.1", loaded.WarpEndpointHost);
         Assert.Equal(500, loaded.WarpEndpointPort);
         Assert.Equal("MASQUE", loaded.WarpProtocol);
+        Assert.Equal("Medium", new AppSettings().DpiMode);
 
         try { Directory.Delete(testDirectory, recursive: true); } catch { }
     }

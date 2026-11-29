@@ -40,7 +40,6 @@ object UpdateService {
 
     private const val CURRENT_SINGBOX_VERSION = "1.14.4"
     private const val CURRENT_BYEDPI_VERSION = "0.17.3"
-    private const val CURRENT_GOODBYEDPI_VERSION = "0.2.2"
 
     fun getAppVersion(context: Context? = null): String {
         return try {
@@ -120,12 +119,10 @@ object UpdateService {
         val appUpdateDeferred = async { checkForAppUpdate(context) }
         val singboxDeferred = async { fetchLatestReleaseTag("SagerNet/sing-box") }
         val byedpiDeferred = async { fetchLatestReleaseTag("hufrea/byedpi") }
-        val goodbyedpiDeferred = async { fetchLatestReleaseTag("ValdikSS/GoodbyeDPI") }
 
         val appUpdate = appUpdateDeferred.await()
         val latestSingbox = singboxDeferred.await() ?: CURRENT_SINGBOX_VERSION
         val latestByedpi = byedpiDeferred.await() ?: CURRENT_BYEDPI_VERSION
-        val latestGoodbyeDpi = goodbyedpiDeferred.await() ?: CURRENT_GOODBYEDPI_VERSION
 
         val list = listOf(
             UpstreamComponent(
@@ -141,13 +138,6 @@ object UpdateService {
                 currentVersion = CURRENT_BYEDPI_VERSION,
                 latestVersion = latestByedpi,
                 isUpToDate = !isNewerVersion(latestByedpi, CURRENT_BYEDPI_VERSION)
-            ),
-            UpstreamComponent(
-                name = "محرك GoodbyeDPI لويندوز",
-                repo = "ValdikSS/GoodbyeDPI",
-                currentVersion = CURRENT_GOODBYEDPI_VERSION,
-                latestVersion = latestGoodbyeDpi,
-                isUpToDate = !isNewerVersion(latestGoodbyeDpi, CURRENT_GOODBYEDPI_VERSION)
             )
         )
 

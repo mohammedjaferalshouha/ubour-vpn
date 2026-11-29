@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Ubour.Models;
@@ -295,6 +296,7 @@ public class SingboxManager : IDisposable
             };
 
             string? traceBody = null;
+            string? succeededTraceUrl = null;
             long latencyMs = 0;
 
             foreach (string traceUrl in new[] { "https://1.1.1.1/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace" })
@@ -312,6 +314,7 @@ public class SingboxManager : IDisposable
                             !body.Contains("warp=off", StringComparison.OrdinalIgnoreCase))
                         {
                             traceBody = body;
+                            succeededTraceUrl = traceUrl;
                             latencyMs = Math.Max(1, sw.ElapsedMilliseconds);
                             break;
                         }
@@ -334,6 +337,24 @@ public class SingboxManager : IDisposable
 
             if (measureSpeed)
             {
+                // Measure warm tunnel RTT on the already-open session for fair comparison across active and candidate paths.
+                if (!string.IsNullOrEmpty(succeededTraceUrl))
+                {
+                    try
+                    {
+                        var warmSw = Stopwatch.StartNew();
+                        using var warmResp = await http.GetAsync(succeededTraceUrl).ConfigureAwait(false);
+                        if (warmResp.IsSuccessStatusCode)
+                        {
+                            _ = await warmResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            warmSw.Stop();
+                            long warmMs = Math.Max(1, warmSw.ElapsedMilliseconds);
+                            latencyMs = Math.Min(latencyMs, warmMs);
+                        }
+                    }
+                    catch { }
+                }
+
                 try
                 {
                     var speedSw = Stopwatch.StartNew();
@@ -482,7 +503,7 @@ public class SingboxManager : IDisposable
     private static object BuildWarpMasqueConfigObject(int upstreamSocksPort, string endpointHost, bool enableAdBlock, bool includeTun, int mixedPort)
     {
         var dnsObj = BuildDnsConfig(enableAdBlock, "warp-ep", "1.1.1.1", endpointHost, useTcpRemoteDns: true);
-        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", endpointHost, endpointPort: 0, isMasqueSocks: true);
+        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", endpointHost, endpointPort: 0, isMasqueSocks: true, includeTun: includeTun);
 
         var inboundsList = new List<object>();
         if (includeTun)
@@ -540,7 +561,7 @@ public class SingboxManager : IDisposable
     private static object BuildWarpConfigObject(WarpConfig warp, bool enableAdBlock, bool includeTun, int mixedPort)
     {
         var dnsObj = BuildDnsConfig(enableAdBlock, "warp-ep", "1.1.1.1", warp.EndpointHost);
-        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", warp.EndpointHost, warp.EndpointPort);
+        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", warp.EndpointHost, warp.EndpointPort, isMasqueSocks: false, includeTun: includeTun);
 
         bool hasIpv6 = IsIpv6Supported();
         string[] addresses = hasIpv6 && !string.IsNullOrWhiteSpace(warp.LocalIpv6)
@@ -903,13 +924,14 @@ public class SingboxManager : IDisposable
         }
     }
 
-    private static object[] BuildRouteRules(bool enableAdBlock, string mainOutbound, string? endpointHost = null, int endpointPort = 0, bool isMasqueSocks = false)
+    private static object[] BuildRouteRules(bool enableAdBlock, string mainOutbound, string? endpointHost = null, int endpointPort = 0, bool isMasqueSocks = false, bool includeTun = false)
     {
         var rules = new List<object>();
 
-        if (isMasqueSocks)
+        if (isMasqueSocks || (includeTun && mainOutbound != "direct"))
         {
-            // Keep usque.exe direct BEFORE any catch-all / QUIC block rules to avoid TUN routing loops.
+            // Keep usque.exe direct BEFORE any catch-all / QUIC block rules to avoid TUN routing loops
+            // and allow live MASQUE probing while connected over WireGuard.
             rules.Add(new
             {
                 process_name = new string[] { "usque.exe" },
@@ -925,6 +947,19 @@ public class SingboxManager : IDisposable
             rules.Add(new
             {
                 domain = new string[] { "consumer-masque.cloudflareclient.com", "api.cloudflareclient.com" },
+                action = "route",
+                outbound = "direct"
+            });
+        }
+
+        if (includeTun && mainOutbound != "direct")
+        {
+            // Allow live WireGuard endpoint probes (UDP handshakes and temporary probe tunnels)
+            // to bypass the active TUN interface so mid-session fastest-port switching measures real network latency.
+            rules.Add(new
+            {
+                network = "udp",
+                ip_cidr = WarpManager.CandidateIps.Select(ip => $"{ip}/32").ToArray(),
                 action = "route",
                 outbound = "direct"
             });
@@ -1098,27 +1133,46 @@ public class SingboxManager : IDisposable
         }
     }
 
+    private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+
     private void HandleProcessLog(string line, bool isError)
     {
-        if (line.Contains("inbound/tun[tun-in]: started at Ubour-tun", StringComparison.OrdinalIgnoreCase))
+        string cleanLine = AnsiEscapeRegex.Replace(line, string.Empty);
+
+        if (cleanLine.Contains("inbound/tun[tun-in]: started at Ubour-tun", StringComparison.OrdinalIgnoreCase))
             _tunStarted = true;
 
-        if (line.Contains("endpoint/wireguard[warp-ep]", StringComparison.OrdinalIgnoreCase) &&
-            (line.Contains("unable to update bind", StringComparison.OrdinalIgnoreCase) ||
-             line.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
-             line.Contains("fatal", StringComparison.OrdinalIgnoreCase)))
-            _warpStartupError ??= line;
+        if (cleanLine.Contains("endpoint/wireguard[warp-ep]", StringComparison.OrdinalIgnoreCase) &&
+            (cleanLine.Contains("unable to update bind", StringComparison.OrdinalIgnoreCase) ||
+             cleanLine.Contains("failed", StringComparison.OrdinalIgnoreCase) ||
+             cleanLine.Contains("fatal", StringComparison.OrdinalIgnoreCase)))
+            _warpStartupError ??= cleanLine;
 
-        if (line.Contains("inbound/tun[tun-in]", StringComparison.OrdinalIgnoreCase) &&
-            (line.Contains("error", StringComparison.OrdinalIgnoreCase) || line.Contains("failed", StringComparison.OrdinalIgnoreCase)))
-            _warpStartupError ??= line;
+        if (cleanLine.Contains("inbound/tun[tun-in]", StringComparison.OrdinalIgnoreCase) &&
+            (cleanLine.Contains("error", StringComparison.OrdinalIgnoreCase) || cleanLine.Contains("failed", StringComparison.OrdinalIgnoreCase)))
+            _warpStartupError ??= cleanLine;
 
-        if (line.Contains("outbound/socks[warp-ep]", StringComparison.OrdinalIgnoreCase) &&
-            line.Contains("fatal", StringComparison.OrdinalIgnoreCase))
-            _warpStartupError ??= line;
+        if (cleanLine.Contains("outbound/socks[warp-ep]", StringComparison.OrdinalIgnoreCase) &&
+            cleanLine.Contains("fatal", StringComparison.OrdinalIgnoreCase))
+            _warpStartupError ??= cleanLine;
 
-        if (isError) AppLogger.Warn($"[sing-box] {line}");
-        else AppLogger.Info($"[sing-box] {line}");
+        if (cleanLine.Contains("FATAL", StringComparison.OrdinalIgnoreCase) ||
+            cleanLine.Contains("ERROR", StringComparison.OrdinalIgnoreCase))
+        {
+            AppLogger.Error($"[sing-box] {cleanLine}");
+        }
+        else if (cleanLine.Contains("WARN", StringComparison.OrdinalIgnoreCase))
+        {
+            AppLogger.Warn($"[sing-box] {cleanLine}");
+        }
+        else if (cleanLine.Contains("INFO", StringComparison.OrdinalIgnoreCase) || !isError)
+        {
+            AppLogger.Info($"[sing-box] {cleanLine}");
+        }
+        else
+        {
+            AppLogger.Warn($"[sing-box] {cleanLine}");
+        }
     }
 
     public void Stop()

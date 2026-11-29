@@ -1,10 +1,14 @@
 package com.ubour.vpn.ui
 
 import android.Manifest
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.net.VpnService
@@ -14,22 +18,27 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.ubour.vpn.R
+import com.ubour.vpn.UbourApplication
 import com.ubour.vpn.adblock.AdBlockEngine
 import com.ubour.vpn.adblock.FilterUpdateService
 import com.ubour.vpn.core.AppOperationMode
@@ -39,9 +48,11 @@ import com.ubour.vpn.core.VpnState
 import com.ubour.vpn.core.VpnStateManager
 import com.ubour.vpn.databinding.ActivityMainBinding
 import com.ubour.vpn.databinding.DialogAppsSelectorBinding
+import com.ubour.vpn.databinding.DialogBatteryPromptBinding
 import com.ubour.vpn.databinding.DialogSettingsBinding
 import com.ubour.vpn.databinding.DialogUpdateBinding
 import com.ubour.vpn.databinding.DialogWarpEndpointsBinding
+import com.ubour.vpn.receiver.BatteryPromptReceiver
 import com.ubour.vpn.service.UbourVpnService
 import com.ubour.vpn.service.UpdateService
 import com.ubour.vpn.warp.EndpointCheckState
@@ -58,6 +69,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: SharedPreferences
     private var errorDialog: AlertDialog? = null
+    private var batteryPromptDialog: AlertDialog? = null
+    private var hasShownBatteryPromptThisLaunch: Boolean = false
+    private var lastAdBlockOpModeOrdinal: Int = AppOperationMode.WARP_AND_ADBLOCK.ordinal
 
     private val vpnPrepareLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -74,6 +88,8 @@ class MainActivity : AppCompatActivity() {
     ) { isGranted ->
         if (!isGranted) {
             Toast.makeText(this, R.string.notification_permission_required, Toast.LENGTH_SHORT).show()
+        } else if (shouldShowBatteryPrompt() && batteryPromptDialog?.isShowing == true) {
+            postBatteryOptimizationNotification()
         }
     }
 
@@ -86,6 +102,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // Ensure status bar and navigation bar icons contrast properly in Light and Dark themes
+        val isNightMode = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isNightMode
+            isAppearanceLightNavigationBars = !isNightMode
+        }
 
         // Ensure header layout has comfortable spacing below Android status bar
         ViewCompat.setOnApplyWindowInsetsListener(binding.headerLayout) { view, insets ->
@@ -100,6 +124,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Initialize AdBlock rules in background & check online updates
+        WarpManager.ensureEndpointsLoaded(applicationContext)
         lifecycleScope.launch {
             AdBlockEngine.initialize(applicationContext)
             if (FilterUpdateService.isUpdateNeeded(applicationContext)) {
@@ -116,6 +141,155 @@ class MainActivity : AppCompatActivity() {
         checkPermissions()
         setupUI()
         observeVpnState()
+        handleAutoConnectIntent(intent)
+        checkAndShowBatteryOptimizationPrompt()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isBatteryOptimizationExempted()) {
+            batteryPromptDialog?.dismiss()
+            batteryPromptDialog = null
+            BatteryPromptReceiver.cancelBatteryNotification(this)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoConnectIntent(intent)
+    }
+
+    private fun handleAutoConnectIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(BatteryPromptReceiver.EXTRA_BATTERY_PROMPT_APPROVE, false) == true) {
+            intent.removeExtra(BatteryPromptReceiver.EXTRA_BATTERY_PROMPT_APPROVE)
+            hasShownBatteryPromptThisLaunch = true
+            batteryPromptDialog?.dismiss()
+            batteryPromptDialog = null
+            BatteryPromptReceiver.cancelBatteryNotification(this)
+            requestIgnoreBatteryOptimization()
+        }
+        if (intent?.getBooleanExtra(UbourVpnService.EXTRA_AUTO_CONNECT_WARP, false) == true) {
+            intent.removeExtra(UbourVpnService.EXTRA_AUTO_CONNECT_WARP)
+            binding.rbOpWarp.isChecked = true
+            if (VpnStateManager.state.value == VpnState.DISCONNECTED) {
+                prepareAndStartVpn()
+            }
+        }
+    }
+
+    private fun isBatteryOptimizationExempted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun shouldShowBatteryPrompt(): Boolean {
+        if (isBatteryOptimizationExempted()) return false
+        val dontShowAgain = prefs.getBoolean(BatteryPromptReceiver.KEY_BATTERY_DONT_SHOW_AGAIN, false)
+        return !dontShowAgain
+    }
+
+    private fun checkAndShowBatteryOptimizationPrompt() {
+        if (isBatteryOptimizationExempted()) {
+            batteryPromptDialog?.dismiss()
+            batteryPromptDialog = null
+            BatteryPromptReceiver.cancelBatteryNotification(this)
+            return
+        }
+        if (hasShownBatteryPromptThisLaunch || !shouldShowBatteryPrompt()) return
+        hasShownBatteryPromptThisLaunch = true
+
+        postBatteryOptimizationNotification()
+
+        batteryPromptDialog?.dismiss()
+        val dialogBinding = DialogBatteryPromptBinding.inflate(layoutInflater)
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogBinding.root)
+            .setCancelable(false)
+            .create()
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        dialogBinding.btnApproveBattery.setOnClickListener {
+            if (dialogBinding.cbDontShowBatteryPromptAgain.isChecked) {
+                prefs.edit().putBoolean(BatteryPromptReceiver.KEY_BATTERY_DONT_SHOW_AGAIN, true).apply()
+            }
+            BatteryPromptReceiver.cancelBatteryNotification(this)
+            dialog.dismiss()
+            requestIgnoreBatteryOptimization()
+        }
+
+        dialogBinding.btnIgnoreBattery.setOnClickListener {
+            if (dialogBinding.cbDontShowBatteryPromptAgain.isChecked) {
+                prefs.edit().putBoolean(BatteryPromptReceiver.KEY_BATTERY_DONT_SHOW_AGAIN, true).apply()
+            }
+            BatteryPromptReceiver.cancelBatteryNotification(this)
+            dialog.dismiss()
+        }
+
+        dialog.show()
+        batteryPromptDialog = dialog
+    }
+
+    private fun postBatteryOptimizationNotification() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    return
+                }
+            }
+            val approveIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(BatteryPromptReceiver.EXTRA_BATTERY_PROMPT_APPROVE, true)
+            }
+            val approvePendingIntent = PendingIntent.getActivity(
+                this,
+                201,
+                approveIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val ignoreIntent = Intent(this, BatteryPromptReceiver::class.java).apply {
+                action = BatteryPromptReceiver.ACTION_BATTERY_IGNORE
+            }
+            val ignorePendingIntent = PendingIntent.getBroadcast(
+                this,
+                202,
+                ignoreIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val dontShowIntent = Intent(this, BatteryPromptReceiver::class.java).apply {
+                action = BatteryPromptReceiver.ACTION_BATTERY_DONT_SHOW
+            }
+            val dontShowPendingIntent = PendingIntent.getBroadcast(
+                this,
+                203,
+                dontShowIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val msg = getString(R.string.battery_prompt_message)
+            val notification = NotificationCompat.Builder(this, UbourApplication.ALERT_CHANNEL_ID)
+                .setContentTitle(getString(R.string.battery_prompt_title))
+                .setContentText(msg)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
+                .setSmallIcon(R.drawable.ic_ubour_logo)
+                .setContentIntent(approvePendingIntent)
+                .setAutoCancel(true)
+                .setOngoing(false)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .addAction(0, getString(R.string.battery_prompt_approve), approvePendingIntent)
+                .addAction(0, getString(R.string.battery_prompt_ignore), ignorePendingIntent)
+                .addAction(0, getString(R.string.battery_prompt_dont_show_again), dontShowPendingIntent)
+                .build()
+
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(UbourApplication.BATTERY_PROMPT_NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+        }
     }
 
     private fun checkPermissions() {
@@ -137,6 +311,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val savedOpMode = prefs.getInt("op_mode", AppOperationMode.WARP_AND_ADBLOCK.ordinal)
+        lastAdBlockOpModeOrdinal = prefs.getInt("last_adblock_op_mode", AppOperationMode.WARP_AND_ADBLOCK.ordinal)
+        if (savedOpMode == AppOperationMode.WARP_AND_ADBLOCK.ordinal ||
+            savedOpMode == AppOperationMode.VPN_AND_ADBLOCK.ordinal ||
+            savedOpMode == AppOperationMode.ADBLOCK_ONLY.ordinal
+        ) {
+            lastAdBlockOpModeOrdinal = savedOpMode
+        }
         when (savedOpMode) {
             AppOperationMode.VPN_AND_ADBLOCK.ordinal -> {
                 binding.rbOpFull.isChecked = true
@@ -168,9 +349,20 @@ class MainActivity : AppCompatActivity() {
         binding.switchAdBlock.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean("adblock_enabled", isChecked).apply()
             if (!isChecked) {
-                binding.rbOpVpnOnly.isChecked = true
+                val currentMode = getSelectedOpMode()
+                if (currentMode != AppOperationMode.VPN_ONLY) {
+                    lastAdBlockOpModeOrdinal = currentMode.ordinal
+                    prefs.edit().putInt("last_adblock_op_mode", lastAdBlockOpModeOrdinal).apply()
+                }
+                if (!binding.rbOpVpnOnly.isChecked) {
+                    binding.rbOpVpnOnly.isChecked = true
+                }
             } else if (binding.rbOpVpnOnly.isChecked) {
-                binding.rbOpWarp.isChecked = true
+                when (lastAdBlockOpModeOrdinal) {
+                    AppOperationMode.VPN_AND_ADBLOCK.ordinal -> binding.rbOpFull.isChecked = true
+                    AppOperationMode.ADBLOCK_ONLY.ordinal -> binding.rbOpAdBlockOnly.isChecked = true
+                    else -> binding.rbOpWarp.isChecked = true
+                }
             }
         }
 
@@ -214,7 +406,12 @@ class MainActivity : AppCompatActivity() {
                     AppOperationMode.WARP_AND_ADBLOCK
                 }
             }
-            prefs.edit().putInt("op_mode", opMode.ordinal).apply()
+            val editor = prefs.edit().putInt("op_mode", opMode.ordinal)
+            if (opMode != AppOperationMode.VPN_ONLY) {
+                lastAdBlockOpModeOrdinal = opMode.ordinal
+                editor.putInt("last_adblock_op_mode", opMode.ordinal)
+            }
+            editor.apply()
         }
 
         binding.rgBypassModes.setOnCheckedChangeListener { _, checkedId ->
@@ -231,6 +428,19 @@ class MainActivity : AppCompatActivity() {
                 VpnState.DISCONNECTED -> prepareAndStartVpn()
                 VpnState.CONNECTED -> stopVpnService()
                 VpnState.CONNECTING, VpnState.DISCONNECTING -> { /* Ignore */ }
+            }
+        }
+
+        binding.btnFastestWarp.setOnClickListener {
+            if (VpnStateManager.state.value == VpnState.CONNECTED &&
+                VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK &&
+                !VpnStateManager.isOptimizingWarp.value &&
+                !VpnStateManager.isRecoveringWarp.value
+            ) {
+                val serviceIntent = Intent(this, UbourVpnService::class.java).apply {
+                    action = UbourVpnService.ACTION_SWITCH_FASTEST_WARP
+                }
+                startService(serviceIntent)
             }
         }
 
@@ -341,6 +551,14 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    while (true) {
+                        if (VpnStateManager.state.value == VpnState.CONNECTED) {
+                            updateStatsUI(VpnStateManager.stats.value)
+                        }
+                        kotlinx.coroutines.delay(1000)
+                    }
+                }
+                launch {
                     VpnStateManager.errorMessage.collect { errorMsg ->
                         if (!errorMsg.isNullOrBlank()) {
                             binding.tvStatusDesc.text = errorMsg
@@ -357,22 +575,124 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     VpnStateManager.activeWarpEndpoint.collect {
                         refreshWarpEndpointSummary()
+                        refreshConnectedStatusDesc()
                     }
                 }
                 launch {
-                    VpnStateManager.isRecoveringWarp.collect { recovering ->
+                    VpnStateManager.activeWarpLocation.collect {
                         refreshWarpEndpointSummary()
-                        if (VpnStateManager.state.value == VpnState.CONNECTED &&
-                            VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK
+                        refreshConnectedStatusDesc()
+                    }
+                }
+                launch {
+                    VpnStateManager.activeWarpLatencyMs.collect {
+                        refreshConnectedStatusDesc()
+                    }
+                }
+                launch {
+                    WarpManager.scanState.collect {
+                        refreshWarpEndpointSummary()
+                    }
+                }
+                launch {
+                    VpnStateManager.isRecoveringWarp.collect {
+                        refreshWarpEndpointSummary()
+                        refreshConnectedStatusDesc()
+                        updateFastestWarpButtonState()
+                    }
+                }
+                launch {
+                    VpnStateManager.isOptimizingWarp.collect {
+                        refreshWarpEndpointSummary()
+                        refreshConnectedStatusDesc()
+                        updateFastestWarpButtonState()
+                    }
+                }
+                launch {
+                    VpnStateManager.warpProbeProgress.collect { prog ->
+                        updateFastestWarpButtonState()
+                        if (VpnStateManager.state.value == VpnState.CONNECTING &&
+                            VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK &&
+                            prog != null
                         ) {
-                            binding.tvStatusDesc.text = if (recovering) {
-                                getString(R.string.status_recovering_warp)
-                            } else {
-                                getString(R.string.status_desc_on)
-                            }
+                            binding.tvStatusDesc.text = getString(
+                                R.string.status_connecting_warp_scan_progress,
+                                prog.first,
+                                prog.second
+                            )
+                        } else if (VpnStateManager.state.value == VpnState.CONNECTED) {
+                            refreshConnectedStatusDesc()
                         }
                     }
                 }
+                launch {
+                    VpnStateManager.statusNoticeMessage.collect { notice ->
+                        if (!notice.isNullOrBlank()) {
+                            Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
+                            VpnStateManager.clearStatusNotice()
+                        }
+                    }
+                }
+                launch {
+                    var initialDismissVersion = BatteryPromptReceiver.dismissVersion.value
+                    BatteryPromptReceiver.dismissVersion.collect { ver ->
+                        if (ver != initialDismissVersion) {
+                            initialDismissVersion = ver
+                            batteryPromptDialog?.dismiss()
+                            batteryPromptDialog = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateFastestWarpButtonState() {
+        val state = VpnStateManager.state.value
+        val opMode = VpnStateManager.currentMode.value
+        if (state == VpnState.CONNECTED && opMode == AppOperationMode.WARP_AND_ADBLOCK) {
+            binding.btnFastestWarp.visibility = View.VISIBLE
+            val optimizing = VpnStateManager.isOptimizingWarp.value
+            val recovering = VpnStateManager.isRecoveringWarp.value
+            val prog = VpnStateManager.warpProbeProgress.value
+            binding.btnFastestWarp.isEnabled = !optimizing && !recovering
+            binding.btnFastestWarp.text = when {
+                optimizing && prog != null -> getString(R.string.btn_fastest_warp_scanning_progress, prog.first, prog.second)
+                optimizing -> getString(R.string.btn_fastest_warp_scanning)
+                else -> getString(R.string.btn_fastest_warp)
+            }
+        } else {
+            binding.btnFastestWarp.visibility = View.GONE
+        }
+    }
+
+    private fun refreshConnectedStatusDesc() {
+        if (VpnStateManager.state.value != VpnState.CONNECTED) return
+        val opMode = VpnStateManager.currentMode.value
+        if (opMode == AppOperationMode.WARP_AND_ADBLOCK) {
+            val recovering = VpnStateManager.isRecoveringWarp.value
+            val optimizing = VpnStateManager.isOptimizingWarp.value
+            val prog = VpnStateManager.warpProbeProgress.value
+            val loc = VpnStateManager.activeWarpLocation.value
+            val lat = VpnStateManager.activeWarpLatencyMs.value
+            binding.tvStatusTitle.text = if (!loc.isNullOrBlank()) {
+                getString(R.string.status_connected_warp_location, loc)
+            } else {
+                getString(R.string.status_connected_warp)
+            }
+            binding.tvStatusDesc.text = when {
+                recovering -> getString(R.string.status_recovering_warp)
+                optimizing && prog != null -> getString(R.string.status_connecting_warp_scan_progress, prog.first, prog.second)
+                optimizing -> getString(R.string.status_optimizing_warp)
+                !loc.isNullOrBlank() && lat > 0L -> getString(R.string.status_desc_on_warp_location_latency, loc, lat)
+                !loc.isNullOrBlank() -> getString(R.string.status_desc_on_warp_location, loc)
+                else -> getString(R.string.status_desc_on)
+            }
+        } else {
+            binding.tvStatusDesc.text = when (opMode) {
+                AppOperationMode.ADBLOCK_ONLY -> getString(R.string.status_desc_on_adblock_only)
+                AppOperationMode.VPN_ONLY -> getString(R.string.status_desc_on_vpn_only)
+                else -> getString(R.string.status_desc_on)
             }
         }
     }
@@ -391,6 +711,7 @@ class MainActivity : AppCompatActivity() {
                 binding.powerGlow.visibility = View.INVISIBLE
                 binding.btnPower.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.power_btn_off_bg))
                 binding.btnPower.setColorFilter(muted)
+                binding.btnPower.contentDescription = getString(R.string.btn_connect)
                 binding.statsCard.visibility = View.GONE
                 setModeControlsEnabled(true)
             }
@@ -402,25 +723,38 @@ class MainActivity : AppCompatActivity() {
                 binding.powerGlow.visibility = View.VISIBLE
                 binding.powerGlow.backgroundTintList = ColorStateList.valueOf(amber)
                 binding.btnPower.setColorFilter(amber)
+                binding.btnPower.contentDescription = getString(R.string.btn_connect)
                 binding.statsCard.visibility = View.GONE
                 setModeControlsEnabled(false)
             }
             VpnState.CONNECTED -> {
                 val opMode = VpnStateManager.currentMode.value
+                val loc = VpnStateManager.activeWarpLocation.value
                 val statusText = when (opMode) {
-                    AppOperationMode.WARP_AND_ADBLOCK -> getString(R.string.status_connected_warp)
+                    AppOperationMode.WARP_AND_ADBLOCK -> {
+                        if (!loc.isNullOrBlank()) {
+                            getString(R.string.status_connected_warp_location, loc)
+                        } else {
+                            getString(R.string.status_connected_warp)
+                        }
+                    }
                     AppOperationMode.VPN_AND_ADBLOCK -> getString(R.string.status_connected_full)
                     AppOperationMode.ADBLOCK_ONLY -> getString(R.string.status_connected_adblock_only)
                     AppOperationMode.VPN_ONLY -> getString(R.string.status_connected)
                     AppOperationMode.CUSTOM_VLESS -> getString(R.string.status_connected_vless)
                 }
                 binding.tvStatusTitle.text = statusText
-                binding.tvStatusDesc.text = getString(R.string.status_desc_on)
+                refreshConnectedStatusDesc()
                 binding.statusDot.backgroundTintList = ColorStateList.valueOf(emerald)
                 binding.powerGlow.visibility = View.VISIBLE
                 binding.powerGlow.backgroundTintList = ColorStateList.valueOf(crimson)
                 binding.btnPower.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.power_btn_on_bg))
                 binding.btnPower.setColorFilter(emerald)
+                binding.btnPower.contentDescription = getString(R.string.btn_disconnect)
+                val showAdBlockStats = opMode != AppOperationMode.VPN_ONLY && AdBlockEngine.isAdBlockActive
+                val adBlockStatsVisibility = if (showAdBlockStats) View.VISIBLE else View.GONE
+                binding.statsAdBlockDivider.visibility = adBlockStatsVisibility
+                binding.statsAdBlockRow.visibility = adBlockStatsVisibility
                 binding.statsCard.visibility = View.VISIBLE
                 setModeControlsEnabled(false)
             }
@@ -429,20 +763,27 @@ class MainActivity : AppCompatActivity() {
                 binding.statusDot.backgroundTintList = ColorStateList.valueOf(amber)
                 binding.powerGlow.visibility = View.INVISIBLE
                 binding.btnPower.setColorFilter(amber)
+                binding.btnPower.contentDescription = getString(R.string.btn_disconnect)
                 setModeControlsEnabled(false)
             }
         }
+        updateFastestWarpButtonState()
         refreshWarpEndpointSummary()
     }
 
     private fun updateStatsUI(stats: TrafficStats) {
-        val elapsedSec = if (stats.connectedSince > 0) (System.currentTimeMillis() - stats.connectedSince) / 1000 else 0
+        val elapsedSec = if (stats.connectedSince > 0) {
+            ((System.currentTimeMillis() - stats.connectedSince) / 1000).coerceAtLeast(stats.elapsedSeconds)
+        } else {
+            stats.elapsedSeconds
+        }
         val hours = elapsedSec / 3600
         val mins = (elapsedSec % 3600) / 60
         val secs = elapsedSec % 60
         binding.tvDuration.text = String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
 
         binding.tvDownload.text = formatBytes(stats.rxBytes)
+        binding.tvUpload.text = formatBytes(stats.txBytes)
         binding.tvBlockedAds.text = stats.blockedAds.toString()
         binding.tvBlockedTrackers.text = stats.blockedTrackers.toString()
     }
@@ -473,27 +814,60 @@ class MainActivity : AppCompatActivity() {
     private fun refreshWarpEndpointSummary() {
         val state = VpnStateManager.state.value
         val activeEp = VpnStateManager.activeWarpEndpoint.value
+        val activeLoc = VpnStateManager.activeWarpLocation.value
         val recovering = VpnStateManager.isRecoveringWarp.value
+        val optimizing = VpnStateManager.isOptimizingWarp.value
         val mode = WarpManager.getSelectionMode(this)
         val manualEp = WarpManager.getManualEndpoint(this)
         val lastEp = WarpManager.getLastWorkingEndpoint(this)
+        val scanSt = WarpManager.scanState.value
+        val bestScanned = WarpManager.getBestKnownWorkingEndpoints(this).firstOrNull()
 
         binding.tvWarpEndpointSummary.text = when {
             recovering -> getString(R.string.status_recovering_warp)
+            optimizing -> getString(R.string.status_optimizing_warp)
             state == VpnState.CONNECTED &&
                 VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK &&
                 !activeEp.isNullOrBlank() -> {
                 if (mode == WarpSelectionMode.MANUAL) {
-                    getString(R.string.warp_summary_manual_connected, activeEp)
+                    if (!activeLoc.isNullOrBlank()) {
+                        getString(R.string.warp_summary_manual_connected_location, activeEp, activeLoc)
+                    } else {
+                        getString(R.string.warp_summary_manual_connected, activeEp)
+                    }
                 } else {
-                    getString(R.string.warp_summary_auto_connected, activeEp)
+                    if (!activeLoc.isNullOrBlank()) {
+                        getString(R.string.warp_summary_auto_connected_location, activeEp, activeLoc)
+                    } else {
+                        getString(R.string.warp_summary_auto_connected, activeEp)
+                    }
                 }
             }
-            mode == WarpSelectionMode.MANUAL && manualEp != null -> {
-                getString(R.string.warp_summary_manual, "${manualEp.first}:${manualEp.second}")
+            scanSt.isFullScanRunning -> {
+                getString(
+                    R.string.warp_summary_background_scanning,
+                    scanSt.scannedCount,
+                    scanSt.totalCount.coerceAtLeast(1),
+                    scanSt.workingCount
+                )
             }
-            lastEp != null -> {
-                getString(R.string.warp_summary_auto_last, "${lastEp.first}:${lastEp.second}")
+            mode == WarpSelectionMode.MANUAL && manualEp != null -> {
+                val loc = WarpManager.getEndpointLocationArabic(this, manualEp.first, manualEp.second)
+                if (!loc.isNullOrBlank()) {
+                    getString(R.string.warp_summary_manual_location, "${manualEp.first}:${manualEp.second}", loc)
+                } else {
+                    getString(R.string.warp_summary_manual, "${manualEp.first}:${manualEp.second}")
+                }
+            }
+            lastEp != null || bestScanned != null -> {
+                val targetHost = lastEp?.first ?: bestScanned!!.host
+                val targetPort = lastEp?.second ?: bestScanned!!.port
+                val loc = WarpManager.getEndpointLocationArabic(this, targetHost, targetPort)
+                if (!loc.isNullOrBlank()) {
+                    getString(R.string.warp_summary_auto_last_location, "$targetHost:$targetPort", loc)
+                } else {
+                    getString(R.string.warp_summary_auto_last, "$targetHost:$targetPort")
+                }
             }
             else -> {
                 getString(R.string.warp_summary_auto_default)
@@ -509,26 +883,13 @@ class MainActivity : AppCompatActivity() {
 
         dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
 
-        val baseList = WarpManager.DEFAULT_WARP_ENDPOINTS.toMutableList()
+        val initialItems = WarpManager.prepareEndpointsForDialog(applicationContext).toMutableList()
         val existingManual = WarpManager.getManualEndpoint(this)
-        if (existingManual != null && !baseList.contains(existingManual)) {
-            baseList.add(0, existingManual)
-        }
-
-        val endpointItems = baseList.map { (h, p) ->
-            WarpEndpointStatus(
-                host = h,
-                port = p,
-                noteArabic = WarpManager.getPortNoteArabic(p)
-            )
-        }.toMutableList()
 
         val textMuted = ContextCompat.getColor(this, R.color.text_muted)
         val emerald = ContextCompat.getColor(this, R.color.accent_emerald)
         val amber = ContextCompat.getColor(this, R.color.accent_amber)
 
-        var scanJob: Job? = null
-        var speedJob: Job? = null
         lateinit var adapter: WarpEndpointsAdapter
 
         fun updateModeTabsAndHeader() {
@@ -563,48 +924,77 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val currentActiveKey = if (
+            VpnStateManager.state.value == VpnState.CONNECTED &&
+            VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK
+        ) {
+            VpnStateManager.activeWarpEndpoint.value
+        } else {
+            null
+        }
+
         adapter = WarpEndpointsAdapter(
-            items = endpointItems,
+            items = initialItems,
             selectedManualKey = if (WarpManager.getSelectionMode(this) == WarpSelectionMode.MANUAL && existingManual != null) {
                 "${existingManual.first}:${existingManual.second}"
             } else {
                 null
             },
+            activeConnectedKey = currentActiveKey,
             onSelectEndpoint = { chosen ->
                 WarpManager.setManualEndpoint(this, chosen.host, chosen.port)
                 updateModeTabsAndHeader()
                 notifyReconnectIfActive()
             },
-            onMeasureSpeed = { item, _ ->
-                if (scanJob?.isActive == true || speedJob?.isActive == true) return@WarpEndpointsAdapter
-                item.isSpeedTesting = true
-                adapter.notifyDataSetChanged()
-                speedJob = lifecycleScope.launch {
-                    try {
-                        val res = WarpManager.measureEndpointSpeedMbps(
-                            context = applicationContext,
-                            host = item.host,
-                            port = item.port
-                        )
-                        item.checkState = if (res.working) EndpointCheckState.WORKING else EndpointCheckState.FAILED
-                        item.latencyMs = res.latencyMs
-                        item.speedMbps = res.speedMbps
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        item.checkState = EndpointCheckState.FAILED
-                        item.latencyMs = -1L
-                    } finally {
-                        item.isSpeedTesting = false
-                        adapter.notifyDataSetChanged()
-                    }
-                }
+            onTestSingleEndpoint = { item ->
+                WarpManager.testSingleEndpoint(applicationContext, item.host, item.port)
+            },
+            onMeasureSpeed = { item ->
+                WarpManager.testSingleEndpointSpeed(applicationContext, item.host, item.port)
             }
         )
 
         dialogBinding.rvWarpEndpoints.layoutManager = LinearLayoutManager(this)
+        (dialogBinding.rvWarpEndpoints.itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         dialogBinding.rvWarpEndpoints.adapter = adapter
+        dialogBinding.rvWarpEndpoints.scrollToPosition(0)
         updateModeTabsAndHeader()
+
+        var wasFullScanning = WarpManager.scanState.value.isFullScanRunning
+        val uiCollectJob: Job = lifecycleScope.launch {
+            WarpManager.scanState.collect { st ->
+                adapter.isFullScanRunning = st.isFullScanRunning
+                adapter.updateItems(st.items)
+                if (st.isFullScanRunning) {
+                    dialogBinding.pbScanEndpoints.max = st.totalCount.coerceAtLeast(1)
+                    dialogBinding.pbScanEndpoints.progress = st.scannedCount
+                    dialogBinding.pbScanEndpoints.visibility = View.VISIBLE
+                    dialogBinding.btnScanEndpoints.text = getString(R.string.btn_stop_scan_warp)
+                    dialogBinding.tvScanSummary.text = getString(
+                        R.string.warp_scan_progress,
+                        st.scannedCount,
+                        st.totalCount,
+                        st.workingCount
+                    )
+                } else {
+                    dialogBinding.pbScanEndpoints.visibility = View.GONE
+                    dialogBinding.btnScanEndpoints.text = getString(R.string.btn_scan_warp_endpoints)
+                    if (st.scannedCount > 0) {
+                        dialogBinding.tvScanSummary.text = getString(
+                            R.string.warp_scan_completed_summary,
+                            st.workingCount,
+                            st.scannedCount
+                        )
+                    } else {
+                        dialogBinding.tvScanSummary.text = getString(R.string.warp_scan_hint)
+                    }
+                    if (wasFullScanning) {
+                        dialogBinding.rvWarpEndpoints.scrollToPosition(0)
+                    }
+                }
+                wasFullScanning = st.isFullScanRunning
+            }
+        }
 
         dialogBinding.btnWarpModeAuto.setOnClickListener {
             WarpManager.setAutoSelectionMode(this)
@@ -614,8 +1004,9 @@ class MainActivity : AppCompatActivity() {
 
         dialogBinding.btnWarpModeManual.setOnClickListener {
             val currentManual = WarpManager.getManualEndpoint(this)
-            val fallbackItem = endpointItems.firstOrNull { it.checkState == EndpointCheckState.WORKING }
-                ?: endpointItems.firstOrNull()
+            val currentItems = WarpManager.scanState.value.items
+            val fallbackItem = currentItems.firstOrNull { it.checkState == EndpointCheckState.WORKING }
+                ?: currentItems.firstOrNull()
             val host = currentManual?.first ?: fallbackItem?.host ?: "162.159.195.1"
             val port = currentManual?.second ?: fallbackItem?.port ?: 4500
             WarpManager.setManualEndpoint(this, host, port)
@@ -624,90 +1015,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         dialogBinding.btnScanEndpoints.setOnClickListener {
-            if (scanJob?.isActive == true) {
-                scanJob?.cancel()
-                WarpManager.stopInteractiveProbe()
-                return@setOnClickListener
-            }
-            speedJob?.cancel()
-
-            endpointItems.forEach {
-                it.checkState = EndpointCheckState.UNTESTED
-                it.latencyMs = -1L
-                it.isSpeedTesting = false
-            }
-            adapter.isFullScanRunning = true
-            dialogBinding.pbScanEndpoints.max = endpointItems.size
-            dialogBinding.pbScanEndpoints.progress = 0
-            dialogBinding.pbScanEndpoints.visibility = View.VISIBLE
-            dialogBinding.btnScanEndpoints.text = getString(R.string.btn_stop_scan_warp)
-
-            var scannedCount = 0
-            var workingCount = 0
-            val targets = endpointItems.map { it.host to it.port }
-
-            scanJob = lifecycleScope.launch {
-                var finishedAll = false
-                try {
-                    WarpManager.scanEndpointsInteractive(
-                        context = applicationContext,
-                        endpoints = targets,
-                        batchSize = 8,
-                        timeoutMs = 1350L,
-                        onBatchStarting = { batch ->
-                            val batchKeys = batch.map { "${it.first}:${it.second}" }.toSet()
-                            endpointItems.forEach {
-                                if (batchKeys.contains(it.key)) {
-                                    it.checkState = EndpointCheckState.TESTING
-                                }
-                            }
-                            adapter.notifyDataSetChanged()
-                        },
-                        onBatchResult = { results ->
-                            val byKey = results.associateBy { "${it.host}:${it.port}" }
-                            endpointItems.forEach { item ->
-                                val res = byKey[item.key]
-                                if (res != null) {
-                                    scannedCount++
-                                    if (res.working) {
-                                        workingCount++
-                                        item.checkState = EndpointCheckState.WORKING
-                                        item.latencyMs = res.latencyMs
-                                    } else {
-                                        item.checkState = EndpointCheckState.FAILED
-                                        item.latencyMs = -1L
-                                    }
-                                }
-                            }
-                            dialogBinding.pbScanEndpoints.progress = scannedCount
-                            dialogBinding.tvScanSummary.text = getString(
-                                R.string.warp_scan_progress,
-                                scannedCount,
-                                endpointItems.size,
-                                workingCount
-                            )
-                            adapter.notifyDataSetChanged()
-                        }
-                    )
-                    finishedAll = true
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    Toast.makeText(this@MainActivity, R.string.warp_scan_error, Toast.LENGTH_SHORT).show()
-                } finally {
-                    endpointItems.forEach {
-                        if (it.checkState == EndpointCheckState.TESTING) {
-                            it.checkState = EndpointCheckState.UNTESTED
-                        }
-                    }
-                    adapter.isFullScanRunning = false
-                    if (finishedAll) {
-                        adapter.sortWorkingFirst()
-                        dialogBinding.rvWarpEndpoints.scrollToPosition(0)
-                    }
-                    dialogBinding.pbScanEndpoints.visibility = View.GONE
-                    dialogBinding.btnScanEndpoints.text = getString(R.string.btn_scan_warp_endpoints)
-                }
+            if (WarpManager.scanState.value.isFullScanRunning) {
+                WarpManager.stopBackgroundFullScan(applicationContext)
+            } else {
+                WarpManager.startBackgroundFullScan(applicationContext)
             }
         }
 
@@ -716,12 +1027,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         dialog.setOnDismissListener {
-            scanJob?.cancel()
-            speedJob?.cancel()
-            WarpManager.stopInteractiveProbe()
+            // Only detach the dialog's UI observer; background scan in WarpManager continues!
+            uiCollectJob.cancel()
         }
 
         dialog.show()
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        )
     }
 
     private fun showSettingsDialog() {
@@ -774,9 +1088,22 @@ class MainActivity : AppCompatActivity() {
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, dnsOptions)
         dialogBinding.spDns.adapter = adapter
 
-        val currentDns = prefs.getString("selected_dns", "8.8.8.8")
-        val selectedIdx = dnsIps.indexOf(currentDns).coerceAtLeast(0)
+        var savedDns = prefs.getString("selected_dns", "8.8.8.8") ?: "8.8.8.8"
+        val selectedIdx = dnsIps.indexOf(savedDns).coerceAtLeast(0)
         dialogBinding.spDns.setSelection(selectedIdx)
+
+        dialogBinding.spDns.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position in dnsIps.indices) {
+                    val chosenDns = dnsIps[position]
+                    if (chosenDns != savedDns) {
+                        savedDns = chosenDns
+                        prefs.edit().putString("selected_dns", chosenDns).apply()
+                    }
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
 
         dialogBinding.tvFilterStatus.text = getString(R.string.filter_update_success, AdBlockEngine.totalRules)
 
@@ -862,19 +1189,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun showVlessConfigDialog() {
         val currentUrl = prefs.getString("custom_vless_url", "") ?: ""
+        val density = resources.displayMetrics.density
+        val horizPadding = (24 * density).toInt()
+        val topPadding = (8 * density).toInt()
+        val bottomPadding = (4 * density).toInt()
+        val inputPadding = (12 * density).toInt()
 
         val input = android.widget.EditText(this).apply {
             hint = "vless://uuid@host:port?security=reality&sni=...&pbk=...&sid=..."
             setText(currentUrl)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            setPadding(32, 32, 32, 32)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+            setHintTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_muted))
+            textDirection = View.TEXT_DIRECTION_LTR
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(inputPadding, inputPadding, inputPadding, inputPadding)
+        }
+
+        val container = FrameLayout(this).apply {
+            setPadding(horizPadding, topPadding, horizPadding, bottomPadding)
+            addView(
+                input,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
         }
 
         AlertDialog.Builder(this)
             .setTitle(R.string.dialog_vless_title)
             .setMessage(R.string.settings_vless_desc)
-            .setView(input)
+            .setView(container)
             .setPositiveButton(R.string.btn_save) { _, _ ->
                 val text = input.text.toString().trim()
                 prefs.edit().putString("custom_vless_url", text).apply()
@@ -985,6 +1330,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         dialog.show()
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        )
     }
 
     private fun requestIgnoreBatteryOptimization() {

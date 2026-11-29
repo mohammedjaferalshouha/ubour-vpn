@@ -346,6 +346,7 @@ public sealed class UsqueManager : IDisposable
             };
 
             string? traceBody = null;
+            string? succeededTraceUrl = null;
             long latencyMs = 0;
 
             foreach (string traceUrl in new[] { "https://1.1.1.1/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace" })
@@ -363,6 +364,7 @@ public sealed class UsqueManager : IDisposable
                             !body.Contains("warp=off", StringComparison.OrdinalIgnoreCase))
                         {
                             traceBody = body;
+                            succeededTraceUrl = traceUrl;
                             latencyMs = Math.Max(1, sw.ElapsedMilliseconds);
                             break;
                         }
@@ -385,10 +387,28 @@ public sealed class UsqueManager : IDisposable
 
             if (measureSpeed)
             {
+                // Measure warm tunnel RTT on the already-open session so MASQUE and WireGuard latencies are comparable.
+                if (!string.IsNullOrEmpty(succeededTraceUrl))
+                {
+                    try
+                    {
+                        var warmSw = Stopwatch.StartNew();
+                        using var warmResp = await http.GetAsync(succeededTraceUrl).ConfigureAwait(false);
+                        if (warmResp.IsSuccessStatusCode)
+                        {
+                            _ = await warmResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            warmSw.Stop();
+                            long warmMs = Math.Max(1, warmSw.ElapsedMilliseconds);
+                            latencyMs = Math.Min(latencyMs, warmMs);
+                        }
+                    }
+                    catch { }
+                }
+
                 try
                 {
                     var speedSw = Stopwatch.StartNew();
-                    byte[] bytes = await http.GetByteArrayAsync("https://speed.cloudflare.com/__down?bytes=524288").ConfigureAwait(false);
+                    byte[] bytes = await http.GetByteArrayAsync("https://speed.cloudflare.com/__down?bytes=262144").ConfigureAwait(false);
                     speedSw.Stop();
                     if (bytes.Length > 0 && speedSw.Elapsed.TotalSeconds > 0.001)
                     {
@@ -410,6 +430,28 @@ public sealed class UsqueManager : IDisposable
         {
             return new WarpConnectivityResult { Success = false, ErrorMessage = ex.Message };
         }
+    }
+
+    /// <summary>
+    /// Runs an isolated MASQUE connectivity probe for a single transport (HTTP/3 QUIC or HTTP/2 TLS on port 443)
+    /// and guarantees the temporary usque process stops cleanly before returning.
+    /// </summary>
+    public static async Task<WarpConnectivityResult> VerifyMasqueTransportAsync(
+        string? baseDir = null,
+        bool useHttp2 = false,
+        int timeoutMs = 6000,
+        bool measureSpeed = false,
+        string? configPathOverride = null)
+    {
+        using var probe = new UsqueManager();
+        var res = await probe.StartAndVerifyAsync(
+            baseDir: baseDir,
+            useHttp2: useHttp2,
+            timeoutMs: timeoutMs,
+            measureSpeed: measureSpeed,
+            configPathOverride: configPathOverride).ConfigureAwait(false);
+        probe.Stop();
+        return res;
     }
 
     /// <summary>

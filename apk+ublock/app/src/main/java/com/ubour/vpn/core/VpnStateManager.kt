@@ -25,7 +25,8 @@ data class TrafficStats(
     val connectedSince: Long = 0,
     val blockedAds: Long = 0,
     val blockedTrackers: Long = 0,
-    val totalRules: Int = 0
+    val totalRules: Int = 0,
+    val elapsedSeconds: Long = 0
 )
 
 object VpnStateManager {
@@ -44,8 +45,23 @@ object VpnStateManager {
     private val _activeWarpEndpoint = MutableStateFlow<String?>(null)
     val activeWarpEndpoint: StateFlow<String?> = _activeWarpEndpoint.asStateFlow()
 
+    private val _activeWarpLocation = MutableStateFlow<String?>(null)
+    val activeWarpLocation: StateFlow<String?> = _activeWarpLocation.asStateFlow()
+
+    private val _activeWarpLatencyMs = MutableStateFlow(-1L)
+    val activeWarpLatencyMs: StateFlow<Long> = _activeWarpLatencyMs.asStateFlow()
+
     private val _isRecoveringWarp = MutableStateFlow(false)
     val isRecoveringWarp: StateFlow<Boolean> = _isRecoveringWarp.asStateFlow()
+
+    private val _isOptimizingWarp = MutableStateFlow(false)
+    val isOptimizingWarp: StateFlow<Boolean> = _isOptimizingWarp.asStateFlow()
+
+    private val _warpProbeProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val warpProbeProgress: StateFlow<Pair<Int, Int>?> = _warpProbeProgress.asStateFlow()
+
+    private val _statusNoticeMessage = MutableStateFlow<String?>(null)
+    val statusNoticeMessage: StateFlow<String?> = _statusNoticeMessage.asStateFlow()
 
     fun setOperationMode(mode: AppOperationMode) {
         _currentMode.value = mode
@@ -55,8 +71,32 @@ object VpnStateManager {
         _activeWarpEndpoint.value = endpoint
     }
 
+    fun setActiveWarpLocation(location: String?) {
+        _activeWarpLocation.value = location
+    }
+
+    fun setActiveWarpLatencyMs(latencyMs: Long) {
+        _activeWarpLatencyMs.value = latencyMs
+    }
+
     fun setRecoveringWarp(recovering: Boolean) {
         _isRecoveringWarp.value = recovering
+    }
+
+    fun setOptimizingWarp(optimizing: Boolean) {
+        _isOptimizingWarp.value = optimizing
+    }
+
+    fun setWarpProbeProgress(progress: Pair<Int, Int>?) {
+        _warpProbeProgress.value = progress
+    }
+
+    fun reportStatusNotice(message: String) {
+        _statusNoticeMessage.value = message
+    }
+
+    fun clearStatusNotice() {
+        _statusNoticeMessage.value = null
     }
 
     fun reportError(message: String) {
@@ -72,10 +112,17 @@ object VpnStateManager {
         if (newState == VpnState.CONNECTING || newState == VpnState.CONNECTED) {
             _errorMessage.value = null
         }
+        if (newState == VpnState.CONNECTED || newState == VpnState.DISCONNECTED) {
+            _warpProbeProgress.value = null
+        }
         if (newState == VpnState.DISCONNECTED) {
             _stats.value = TrafficStats()
             _activeWarpEndpoint.value = null
+            _activeWarpLocation.value = null
+            _activeWarpLatencyMs.value = -1L
             _isRecoveringWarp.value = false
+            _isOptimizingWarp.value = false
+            _warpProbeProgress.value = null
         }
     }
 
@@ -87,6 +134,11 @@ object VpnStateManager {
         blockedTrackers: Long = 0,
         totalRules: Int = 0
     ) {
-        _stats.value = TrafficStats(rx, tx, connectedSince, blockedAds, blockedTrackers, totalRules)
+        val elapsedSec = if (connectedSince > 0L) {
+            ((System.currentTimeMillis() - connectedSince) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        _stats.value = TrafficStats(rx, tx, connectedSince, blockedAds, blockedTrackers, totalRules, elapsedSec)
     }
 }

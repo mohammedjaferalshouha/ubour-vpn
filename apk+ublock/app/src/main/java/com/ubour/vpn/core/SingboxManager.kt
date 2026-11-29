@@ -15,7 +15,7 @@ object SingboxManager {
     const val PROBE_BASE_PORT = 10820
     const val DNS_FILTER_PORT = 5355
 
-    private fun buildLocalDnsConfig(): JSONObject {
+    private fun buildLocalDnsConfig(ipv4Only: Boolean = false): JSONObject {
         return JSONObject().apply {
             put("servers", JSONArray().apply {
                 put(JSONObject().apply {
@@ -26,6 +26,9 @@ object SingboxManager {
                 })
             })
             put("final", "dns-filter")
+            if (ipv4Only) {
+                put("strategy", "ipv4_only")
+            }
         }
     }
 
@@ -279,6 +282,9 @@ object SingboxManager {
                     val reader = process?.inputStream?.bufferedReader()
                     while (isRunning()) {
                         val line = reader?.readLine() ?: break
+                        if (line.contains("/data/system/packages.xml: permission denied")) {
+                            continue
+                        }
                         Log.w("SingboxCore", line)
                     }
                 } catch (_: Exception) {}
@@ -310,6 +316,7 @@ object SingboxManager {
                 put("0.0.0.0/0")
                 put("::/0")
             })
+            put("persistent_keepalive_interval", 20)
             if (warp.reserved.size == 3) {
                 put("reserved", JSONArray().apply {
                     warp.reserved.forEach { put(it) }
@@ -330,6 +337,10 @@ object SingboxManager {
             put("workers", workerCount)
         }
 
+        Log.i(
+            TAG,
+            "Generating WARP config: endpoint=${warp.endpointHost}:${warp.endpointPort}, v4=${warp.localIpv4}, v6=${warp.localIpv6}, reserved=${warp.reserved}, adBlock=$enableAdBlock"
+        )
         val root = JSONObject().apply {
             put("log", JSONObject().apply {
                 put("level", "warn")
@@ -337,7 +348,7 @@ object SingboxManager {
             put("endpoints", JSONArray().apply {
                 put(warpEndpoint)
             })
-            put("dns", buildLocalDnsConfig())
+            put("dns", buildLocalDnsConfig(ipv4Only = true))
             put("inbounds", JSONArray().apply {
                 put(JSONObject().apply {
                     put("type", "socks")
@@ -358,6 +369,7 @@ object SingboxManager {
                 put(JSONObject().apply {
                     put("type", "direct")
                     put("tag", "direct")
+                    put("udp_fragment", true)
                 })
             })
             val warpRules = JSONArray().apply {
@@ -374,7 +386,7 @@ object SingboxManager {
                 val sharedRules = buildRouteRules(
                     enableAdBlock = enableAdBlock,
                     outboundTag = "warp-ep",
-                    rejectQuic = false
+                    rejectQuic = true
                 )
                 for (i in 0 until sharedRules.length()) {
                     put(sharedRules.get(i))

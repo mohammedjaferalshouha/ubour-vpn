@@ -24,12 +24,9 @@ public static class DnsManager
     {
         try
         {
-            var validInterfaces = NetworkInterface.GetAllNetworkInterfaces()
+            var baseUpInterfaces = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(ni => ni.OperationalStatus == OperationalStatus.Up &&
                     (ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 || ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet) &&
-                    !ni.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase) &&
                     !ni.Description.Contains("TAP", StringComparison.OrdinalIgnoreCase) &&
                     !ni.Description.Contains("Wintun", StringComparison.OrdinalIgnoreCase) &&
                     !ni.Description.Contains("Ubour", StringComparison.OrdinalIgnoreCase) &&
@@ -39,7 +36,15 @@ public static class DnsManager
                     !ni.Description.Contains("LightWeight", StringComparison.OrdinalIgnoreCase) &&
                     !ni.Name.Contains("Filter", StringComparison.OrdinalIgnoreCase) &&
                     !ni.Name.Contains("QoS", StringComparison.OrdinalIgnoreCase) &&
-                    !ni.Name.Contains("Miniport", StringComparison.OrdinalIgnoreCase))
+                    !ni.Name.Contains("Miniport", StringComparison.OrdinalIgnoreCase) &&
+                    !ni.Name.Contains("Ubour", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            var validInterfaces = baseUpInterfaces
+                .Where(ni =>
+                    !ni.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) &&
+                    !ni.Description.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) &&
+                    !ni.Description.Contains("VMware", StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
             var gatewayInterfaces = validInterfaces
@@ -53,7 +58,18 @@ public static class DnsManager
                 return gatewayInterfaces;
             }
 
-            return validInterfaces.Select(ni => ni.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (validInterfaces.Count > 0)
+            {
+                return validInterfaces.Select(ni => ni.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            }
+
+            // Fallback for virtualized Windows environments (Hyper-V / VMware / cloud VMs)
+            // where the sole active network adapter with an IPv4 gateway is a virtual Ethernet NIC.
+            return baseUpInterfaces
+                .Where(ni => ni.GetIPProperties().GatewayAddresses.Any(g => g.Address != null && g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork))
+                .Select(ni => ni.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
         catch { return new List<string>(); }
     }

@@ -163,6 +163,24 @@
                 android:src="@drawable/ic_power" />
         </FrameLayout>
 
+        <!-- Switch to Fastest Cloudflare WARP Port Button (Shown below Power Circle when connected in WARP mode) -->
+        <Button
+            android:id="@+id/btnFastestWarp"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginBottom="18dp"
+            android:paddingStart="22dp"
+            android:paddingEnd="22dp"
+            android:backgroundTint="@color/cloudflare_orange"
+            android:text="@string/btn_fastest_warp"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:visibility="gone"
+            tools:visibility="visible" />
+
         <!-- Stats Card (Live AdBlock & Traffic Metrics) -->
         <LinearLayout
             android:id="@+id/statsCard"
@@ -235,9 +253,40 @@
                         android:textSize="15sp"
                         android:textStyle="bold" />
                 </LinearLayout>
+
+                <View
+                    android:layout_width="1dp"
+                    android:layout_height="match_parent"
+                    android:background="@color/bg_card_border" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/stat_upload"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11sp" />
+
+                    <TextView
+                        android:id="@+id/tvUpload"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="0.0 MB"
+                        android:textColor="@color/accent_cyan"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </LinearLayout>
 
             <View
+                android:id="@+id/statsAdBlockDivider"
                 android:layout_width="match_parent"
                 android:layout_height="1dp"
                 android:layout_marginTop="12dp"
@@ -246,6 +295,7 @@
 
             <!-- Row 2: Blocked Ads & Blocked Trackers -->
             <LinearLayout
+                android:id="@+id/statsAdBlockRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal">

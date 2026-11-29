@@ -20,7 +20,8 @@ class DnsFilterServer(
     private val localPort: Int = 5355,
     private val socketProtector: ((DatagramSocket) -> Boolean)? = null,
     private val enableFiltering: Boolean = true,
-    private val tcpSocketProtector: ((Socket) -> Boolean)? = null
+    private val tcpSocketProtector: ((Socket) -> Boolean)? = null,
+    @Volatile private var blockIpv6Queries: Boolean = false
 ) {
     private data class CachedDnsEntry(
         val responseBytes: ByteArray,
@@ -38,6 +39,13 @@ class DnsFilterServer(
     fun setUpstreamDns(dns: String) {
         upstreamDns = dns
         dnsCache.clear()
+    }
+
+    fun setBlockIpv6Queries(block: Boolean) {
+        if (blockIpv6Queries != block) {
+            blockIpv6Queries = block
+            dnsCache.clear()
+        }
     }
 
     fun clearCache() {
@@ -106,6 +114,36 @@ class DnsFilterServer(
         return createBlockedResponse(data)
     }
 
+    internal fun resolveIpv6NoDataResponse(data: ByteArray): ByteArray? {
+        if (!blockIpv6Queries) return null
+        if (data.size < 16) return null
+        var offset = 12
+        while (offset < data.size) {
+            val len = data[offset].toInt() and 0xFF
+            if (len == 0) {
+                offset += 1
+                break
+            }
+            if (len > 63 || offset + 1 + len > data.size) return null
+            offset += len + 1
+        }
+        if (offset + 4 > data.size) return null
+        val qtype = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+        if (qtype != 28 && qtype != 65) return null // Intercept Type AAAA (28) and HTTPS/SVCB (65) when IPv6 is disabled on TUN
+        val questionLength = offset + 4
+        val response = ByteBuffer.allocate(questionLength)
+        response.put(data[0])
+        response.put(data[1])
+        response.put(0x81.toByte())
+        response.put(0x80.toByte()) // QR=1, RA=1, RCODE=0 (NOERROR, 0 answers = NODATA)
+        response.putShort(1) // QDCOUNT = 1
+        response.putShort(0) // ANCOUNT = 0
+        response.putShort(0)
+        response.putShort(0)
+        response.put(data, 12, questionLength - 12)
+        return response.array()
+    }
+
     internal fun getCachedResponseForQuery(data: ByteArray): ByteArray? {
         if (data.size < 16) return null
         val key = parseCacheKey(data) ?: return null
@@ -152,31 +190,128 @@ class DnsFilterServer(
                 return
             }
 
+            val ipv6NoData = resolveIpv6NoDataResponse(data)
+            if (ipv6NoData != null) {
+                sendPacket(ipv6NoData, clientAddress, clientPort)
+                return
+            }
+
             val cachedResponse = getCachedResponseForQuery(data)
             if (cachedResponse != null) {
                 sendPacket(cachedResponse, clientAddress, clientPort)
                 return
             }
 
-            // Forward to upstream DNS
-            DatagramSocket().use { upstreamSocket ->
-                socketProtector?.invoke(upstreamSocket)
-                upstreamSocket.soTimeout = 3000
-                val upstreamPacket = DatagramPacket(data, data.size, InetAddress.getByName(upstreamDns), upstreamPort)
-                upstreamSocket.send(upstreamPacket)
-
-                val responseBuffer = ByteArray(4096)
-                val responsePacket = DatagramPacket(responseBuffer, responseBuffer.size)
-                upstreamSocket.receive(responsePacket)
-
-                val responseData = responsePacket.data.copyOf(responsePacket.length)
+            // Forward to upstream DNS with fast UDP retry + TCP fallback
+            val responseData = forwardDnsOverUdpWithRetry(data) ?: forwardDnsOverTcp(data, 1200)
+            if (responseData != null) {
                 cacheUpstreamResponse(data, responseData)
                 sendPacket(responseData, clientAddress, clientPort)
+                return
             }
 
+            val servFail = createServFailResponse(data)
+            if (servFail != null) {
+                sendPacket(servFail, clientAddress, clientPort)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Error handling DNS query: ${e.message}")
+            val servFail = createServFailResponse(data)
+            if (servFail != null) {
+                sendPacket(servFail, clientAddress, clientPort)
+            }
         }
+    }
+
+    private fun forwardDnsOverUdpWithRetry(data: ByteArray): ByteArray? {
+        val targetAddr = try {
+            InetAddress.getByName(upstreamDns)
+        } catch (e: Exception) {
+            return null
+        }
+        val timeouts = intArrayOf(750, 1100)
+        for (attempt in timeouts.indices) {
+            if (!isRunning.get()) return null
+            try {
+                DatagramSocket().use { upstreamSocket ->
+                    socketProtector?.invoke(upstreamSocket)
+                    upstreamSocket.soTimeout = timeouts[attempt]
+                    val upstreamPacket = DatagramPacket(data, data.size, targetAddr, upstreamPort)
+                    upstreamSocket.send(upstreamPacket)
+
+                    val responseBuffer = ByteArray(4096)
+                    val responsePacket = DatagramPacket(responseBuffer, responseBuffer.size)
+                    upstreamSocket.receive(responsePacket)
+                    if (responsePacket.length >= 12) {
+                        return responsePacket.data.copyOf(responsePacket.length)
+                    }
+                }
+            } catch (_: Exception) {
+                // Retry on next attempt or fallback to TCP
+            }
+        }
+        return null
+    }
+
+    private fun forwardDnsOverTcp(data: ByteArray, timeoutMs: Int = 2500): ByteArray? {
+        if (!isRunning.get()) return null
+        return try {
+            Socket().use { upstreamSocket ->
+                tcpSocketProtector?.invoke(upstreamSocket)
+                upstreamSocket.soTimeout = timeoutMs
+                upstreamSocket.connect(InetSocketAddress(InetAddress.getByName(upstreamDns), upstreamPort), timeoutMs)
+
+                val upOut = DataOutputStream(upstreamSocket.getOutputStream())
+                val upIn = DataInputStream(upstreamSocket.getInputStream())
+                upOut.writeShort(data.size)
+                upOut.write(data)
+                upOut.flush()
+
+                val respLen = upIn.readUnsignedShort()
+                if (respLen in 12..65535) {
+                    val responseData = ByteArray(respLen)
+                    upIn.readFully(responseData)
+                    responseData
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun createServFailResponse(query: ByteArray): ByteArray? {
+        if (query.size < 12) return null
+        var offset = 12
+        while (offset < query.size) {
+            val len = query[offset].toInt() and 0xFF
+            if (len == 0) {
+                offset += 1
+                break
+            }
+            if ((len and 0xC0) == 0xC0) {
+                offset += 2
+                break
+            }
+            if (len > 63 || offset + 1 + len > query.size) return null
+            offset += len + 1
+        }
+        val questionLength = (offset + 4).coerceAtMost(query.size)
+        if (questionLength < 12) return null
+        val resp = ByteBuffer.allocate(questionLength)
+        resp.put(query[0])
+        resp.put(query[1])
+        resp.put(0x81.toByte())
+        resp.put(0x82.toByte()) // QR=1, RA=1, RCODE=2 (SERVFAIL)
+        resp.putShort(1) // QDCOUNT=1
+        resp.putShort(0) // ANCOUNT=0
+        resp.putShort(0) // NSCOUNT=0
+        resp.putShort(0) // ARCOUNT=0
+        if (questionLength > 12) {
+            resp.put(query, 12, questionLength - 12)
+        }
+        return resp.array()
     }
 
     private fun handleTcpDnsQuery(client: Socket) {
@@ -195,6 +330,14 @@ class DnsFilterServer(
                 if (blockedResponse != null) {
                     output.writeShort(blockedResponse.size)
                     output.write(blockedResponse)
+                    output.flush()
+                    return
+                }
+
+                val ipv6NoData = resolveIpv6NoDataResponse(data)
+                if (ipv6NoData != null) {
+                    output.writeShort(ipv6NoData.size)
+                    output.write(ipv6NoData)
                     output.flush()
                     return
                 }
