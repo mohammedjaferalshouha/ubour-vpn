@@ -24,8 +24,8 @@ android {
         applicationId = "com.ubour.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = propVersionCode ?: 10616
-        versionName = propVersionName ?: "1.6.16"
+        versionCode = propVersionCode ?: 10617
+        versionName = propVersionName ?: "1.6.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
