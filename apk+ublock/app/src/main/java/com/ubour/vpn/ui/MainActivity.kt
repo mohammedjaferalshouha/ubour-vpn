@@ -123,14 +123,10 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // Initialize AdBlock rules in background & check online updates
+        // Initialize AdBlock rules in background & check online updates in app-scoped coroutine
         WarpManager.ensureEndpointsLoaded(applicationContext)
+        FilterUpdateService.triggerBackgroundUpdateIfNeeded(applicationContext)
         lifecycleScope.launch {
-            AdBlockEngine.initialize(applicationContext)
-            if (FilterUpdateService.isUpdateNeeded(applicationContext)) {
-                FilterUpdateService.updateFiltersOnline(applicationContext)
-            }
-            
             // Auto check app update in background
             val update = UpdateService.checkForAppUpdate(applicationContext)
             if (update.hasUpdate) {

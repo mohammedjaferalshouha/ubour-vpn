@@ -355,6 +355,7 @@ object SingboxManager {
                     put("tag", "socks-in")
                     put("listen", "127.0.0.1")
                     put("listen_port", SOCKS_PORT)
+                    put("udp_timeout", "5m")
                 })
                 put(JSONObject().apply {
                     put("type", "direct")
@@ -386,7 +387,7 @@ object SingboxManager {
                 val sharedRules = buildRouteRules(
                     enableAdBlock = enableAdBlock,
                     outboundTag = "warp-ep",
-                    rejectQuic = true
+                    rejectQuic = false
                 )
                 for (i in 0 until sharedRules.length()) {
                     put(sharedRules.get(i))
@@ -415,6 +416,7 @@ object SingboxManager {
                     put("tag", "socks-in")
                     put("listen", "127.0.0.1")
                     put("listen_port", SOCKS_PORT)
+                    put("udp_timeout", "5m")
                 })
             })
             put("outbounds", JSONArray().apply {
@@ -453,6 +455,7 @@ object SingboxManager {
                     put("tag", "socks-in")
                     put("listen", "127.0.0.1")
                     put("listen_port", SOCKS_PORT)
+                    put("udp_timeout", "5m")
                 })
             })
             put("outbounds", JSONArray().apply {
@@ -492,6 +495,7 @@ object SingboxManager {
                     put("tag", "socks-in")
                     put("listen", "127.0.0.1")
                     put("listen_port", SOCKS_PORT)
+                    put("udp_timeout", "5m")
                 })
             })
             put("outbounds", JSONArray().apply {

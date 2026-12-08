@@ -82,7 +82,71 @@ class AdBlockEngineTest {
         assertTrue(AdBlockEngine.isDomainBlocked("ads.example.com"))
         assertTrue(AdBlockEngine.isDomainBlocked("tracking.com"))
 
-        // Whitelisted domain
+        // Whitelisted domain (exact and hierarchical subdomain)
         assertFalse(AdBlockEngine.isDomainBlocked("whitelist-ads.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("sub.whitelist-ads.com"))
+    }
+
+    @Test
+    fun testHttpOptionRulesAreSkippedAndImportantIsKept() {
+        AdBlockEngine.loadRulesForTesting(
+            listOf(
+                "||facebook.com^\$removeparam=fbclid",
+                "||youtube.com^\$third-party",
+                "||reddit.com^\$csp=script-src",
+                "||example-ad.com^\$important",
+                "||example-bad.com^/banner.js",
+                "example.com##.ad-banner"
+            )
+        )
+
+        assertFalse(AdBlockEngine.isDomainBlocked("facebook.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("graph.facebook.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("youtube.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("reddit.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("example-bad.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("example.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("example-ad.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("sub.example-ad.com"))
+    }
+
+    @Test
+    fun testProtectedCorePlatformsAndLocalDomainsNotBlockedWhileAdSubdomainsRemainBlocked() {
+        AdBlockEngine.loadRulesForTesting(
+            listOf(
+                "||facebook.com^",
+                "||instagram.com^",
+                "||graph.instagram.com^",
+                "||youtube.com^",
+                "||dit.whatsapp.net^",
+                "||xy.fbcdn.net^",
+                "||notifications.googleapis.com^",
+                "||hatch-chat-widget.local^",
+                "||an.facebook.com^",
+                "||ads.facebook.com^",
+                "||pixel.facebook.com^",
+                "||ads.youtube.com^",
+                "||doubleclick.net^"
+            )
+        )
+
+        // Core platforms, messaging, Meta AI, and .local domains must not be blocked
+        assertFalse(AdBlockEngine.isDomainBlocked("facebook.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("graph.facebook.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("shortwave.facebook.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("instagram.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("graph.instagram.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("youtube.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("dit.whatsapp.net"))
+        assertFalse(AdBlockEngine.isDomainBlocked("xy.fbcdn.net"))
+        assertFalse(AdBlockEngine.isDomainBlocked("notifications.googleapis.com"))
+        assertFalse(AdBlockEngine.isDomainBlocked("hatch-chat-widget.local"))
+
+        // Dedicated ad and tracking subdomains must remain blocked
+        assertTrue(AdBlockEngine.isDomainBlocked("an.facebook.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("ads.facebook.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("pixel.facebook.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("ads.youtube.com"))
+        assertTrue(AdBlockEngine.isDomainBlocked("doubleclick.net"))
     }
 }

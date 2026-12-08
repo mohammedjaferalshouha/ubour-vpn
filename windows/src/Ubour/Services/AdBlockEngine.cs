@@ -19,11 +19,29 @@ public class AdBlockEngine
     private static long[] _whitelistHashes = Array.Empty<long>();
     private static readonly HashSet<string> ProtectedSystemWhitelist = new(StringComparer.OrdinalIgnoreCase)
     {
-        "youtube.com", "www.youtube.com", "m.youtube.com", "googlevideo.com", "ytimg.com", "i.ytimg.com",
+        "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "i.ytimg.com",
         "google.com", "www.google.com", "google.jo", "google.com.sa", "google.com.eg", "google.com.kw",
-        "chatgpt.com", "openai.com", "chat.openai.com", "ws.chatgpt.com",
-        "whatsapp.com", "whatsapp.net", "web.whatsapp.com",
-        "cloudflare.com", "microsoft.com", "apple.com", "github.com", "githubusercontent.com",
+        "play.google.com", "googleapis.com", "speech.googleapis.com", "storage.googleapis.com",
+        "firebase.googleapis.com", "fcm.googleapis.com", "notifications.googleapis.com",
+        "facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com",
+        "graph.facebook.com", "b-graph.facebook.com", "z-m-graph.facebook.com",
+        "edge-mqtt.facebook.com", "mqtt-mini.facebook.com", "edge-chat.facebook.com",
+        "call.facebook.com", "rupload.facebook.com", "gateway.facebook.com",
+        "shortwave.facebook.com", "meta-ai-realtime.facebook.com", "genai-kepler-realtime.facebook.com",
+        "genai-graph.facebook.com", "hatch-api.facebook.com", "api2.facebook.com",
+        "fb.com", "fbcdn.net", "xy.fbcdn.net", "xz.fbcdn.net", "snr.fbcdn.net",
+        "fbsbx.com", "update.fbsbx.com", "meta.com", "meta.ai", "graph.meta.ai", "api.meta.ai", "rupload.meta.ai",
+        "messenger.com", "www.messenger.com", "edge-chat.messenger.com",
+        "instagram.com", "www.instagram.com", "i.instagram.com",
+        "graph.instagram.com", "graph-fallback.instagram.com", "genai-graph.instagram.com", "cdninstagram.com",
+        "chatgpt.com", "openai.com", "api.openai.com", "bzr.openai.com", "bzrcdn.openai.com",
+        "chat.openai.com", "ws.chatgpt.com", "realtime.chatgpt.com",
+        "anthropic.com", "claude.ai", "api.anthropic.com",
+        "whatsapp.com", "www.whatsapp.com", "whatsapp.net", "web.whatsapp.com",
+        "g.whatsapp.net", "dit.whatsapp.net", "v.whatsapp.net", "mmg.whatsapp.net", "static.whatsapp.net",
+        "telegram.org", "api.telegram.org", "t.me",
+        "reddit.com", "grok.com", "perplexity.ai", "deepseek.com", "deepseek.app", "zoom.us",
+        "cloudflare.com", "microsoft.com", "apple.com", "github.com", "github.io", "githubusercontent.com",
         "dns.msftncsi.com", "msftncsi.com", "www.msftconnecttest.com", "msftconnecttest.com", "ipv6.msftconnecttest.com",
         "netlify.app", "global-weather-observatory.netlify.app",
         "speedtest.net", "www.speedtest.net", "fast.com", "netflix.com",
@@ -128,6 +146,16 @@ public class AdBlockEngine
         }
     }
 
+    private static bool IsLocalDomain(string domain)
+    {
+        return !domain.Contains('.') ||
+               domain.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+               domain.EndsWith(".lan", StringComparison.OrdinalIgnoreCase) ||
+               domain.EndsWith(".arpa", StringComparison.OrdinalIgnoreCase) ||
+               domain.EndsWith(".internal", StringComparison.OrdinalIgnoreCase) ||
+               domain.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static void ParseRule(string rule, List<long> blockedList, List<long> whiteList)
     {
         // Ignore cosmetic / element hiding rules
@@ -152,11 +180,11 @@ public class AdBlockEngine
             var parts = rule.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length >= 2)
             {
-                string domain = parts[1].Trim().ToLowerInvariant();
-                if (domain != "localhost" && domain != "broadcasthost" && domain.Contains('.') && !domain.Contains('#'))
+                string domain = parts[1].Trim().Trim('.').ToLowerInvariant();
+                if (domain != "localhost" && domain != "broadcasthost" && !IsLocalDomain(domain) && !domain.Contains('#'))
                 {
                     if (isWhitelist) whiteList.Add(HashDomain(domain));
-                    else blockedList.Add(HashDomain(domain));
+                    else if (!ProtectedSystemWhitelist.Contains(domain)) blockedList.Add(HashDomain(domain));
                 }
             }
             return;
@@ -170,18 +198,17 @@ public class AdBlockEngine
             rule = rule.Substring(8);
         }
 
-        // Remove options starting with $ (e.g. $third-party,image)
+        // Skip HTTP/browser-specific rules with $ options (e.g. $third-party, $removeparam, $csp, $badfilter)
+        // because stripping them turns URL/content rules into full DNS domain blocks.
         int dollarIdx = rule.IndexOf('$');
         if (dollarIdx != -1)
         {
+            string options = rule.Substring(dollarIdx + 1).Trim();
+            if (!string.Equals(options, "important", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
             rule = rule.Substring(0, dollarIdx);
-        }
-
-        // Remove trailing carat ^
-        int caratIdx = rule.IndexOf('^');
-        if (caratIdx != -1)
-        {
-            rule = rule.Substring(0, caratIdx);
         }
 
         // If rule contains path slash, comma list, wildcard or port, ignore for DNS level blocking
@@ -190,15 +217,26 @@ public class AdBlockEngine
             return;
         }
 
+        // Remove trailing carat ^ (ignore rules with unexpected trailing content after ^)
+        int caratIdx = rule.IndexOf('^');
+        if (caratIdx != -1)
+        {
+            if (caratIdx != rule.Length - 1)
+            {
+                return;
+            }
+            rule = rule.Substring(0, caratIdx);
+        }
+
         string cleanDomain = rule.Trim().Trim('.').ToLowerInvariant();
 
-        if (cleanDomain.Contains('.') && !cleanDomain.Contains(' ') && cleanDomain.Length >= 3)
+        if (!IsLocalDomain(cleanDomain) && !cleanDomain.Contains(' ') && cleanDomain.Length >= 3)
         {
             if (isWhitelist)
             {
                 whiteList.Add(HashDomain(cleanDomain));
             }
-            else
+            else if (!ProtectedSystemWhitelist.Contains(cleanDomain))
             {
                 blockedList.Add(HashDomain(cleanDomain));
             }
@@ -227,21 +265,27 @@ public class AdBlockEngine
     {
         TotalQueries++;
         string domain = rawDomain.Trim().TrimEnd('.').ToLowerInvariant();
-        if (string.IsNullOrEmpty(domain)) return false;
+        if (string.IsNullOrEmpty(domain) || IsLocalDomain(domain)) return false;
 
         if (ProtectedSystemWhitelist.Contains(domain) && !AllowedAdSubdomains.Contains(domain))
         {
             return false;
         }
 
-
         var localBlocked = _blockedHashes;
         var localWhite = _whitelistHashes;
 
         if (localWhite.Length > 0)
         {
-            long dHash = HashDomain(domain);
-            if (Array.BinarySearch(localWhite, dHash) >= 0) return false;
+            if (Array.BinarySearch(localWhite, HashDomain(domain)) >= 0) return false;
+            string curW = domain;
+            while (curW.Contains("."))
+            {
+                int dotW = curW.IndexOf('.');
+                if (dotW == -1 || dotW == curW.Length - 1) break;
+                curW = curW.Substring(dotW + 1);
+                if (Array.BinarySearch(localWhite, HashDomain(curW)) >= 0) return false;
+            }
         }
 
         if (localBlocked.Length == 0) return false;

@@ -242,6 +242,13 @@ class DnsAdBlockSimulationTest {
         // Type A (1) query must not be intercepted by resolveIpv6NoDataResponse
         val aQuery = buildDnsQuery("messenger.com")
         assertNull(dnsServer.resolveIpv6NoDataResponse(aQuery))
+
+        // Type HTTPS/SVCB (65) query must NOT be intercepted so HTTP/3 & TLS parameters work
+        val httpsQuery = buildDnsQuery("graph.facebook.com")
+        httpsQuery[httpsQuery.size - 4] = 0x00.toByte()
+        httpsQuery[httpsQuery.size - 3] = 65.toByte()
+        assertNull(dnsServer.resolveIpv6NoDataResponse(httpsQuery))
+
         dnsServer.setBlockIpv6Queries(false)
     }
 }

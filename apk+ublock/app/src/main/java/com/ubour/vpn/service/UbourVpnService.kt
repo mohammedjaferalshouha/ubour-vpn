@@ -215,6 +215,7 @@ class UbourVpnService : VpnService() {
                 ).apply {
                     start()
                 }
+                AdBlockEngine.onRulesReloaded = { dnsFilterServer?.clearCache() }
                 Log.i(TAG, "DnsFilterServer started with upstream: ${if (isWarpMode) "127.0.0.1:5354" else effectiveDns} (ShieldActive=$isShieldActive, blockIpv6=${!initialEnableTunIpv6})")
 
                 // 2. Start proxy core based on operation mode
@@ -447,17 +448,7 @@ class UbourVpnService : VpnService() {
 
                 // 3. Prepare YAML config for hev-socks5-tunnel
                 val effectiveMtu = if (opMode == AppOperationMode.WARP_AND_ADBLOCK) 1280 else 1500
-                val udpMode = if (socksPort == SingboxManager.SOCKS_PORT) "'udp'" else "'none'"
-                val tun2socksConfig = """
-                tunnel:
-                  mtu: $effectiveMtu
-                socks5:
-                  port: $socksPort
-                  address: 127.0.0.1
-                  udp: $udpMode
-                misc:
-                  task-stack-size: 262144
-                """.trimIndent()
+                val tun2socksConfig = buildTun2SocksConfig(effectiveMtu, socksPort)
 
                 val configFile = File(cacheDir, "tun2socks.tmp").apply {
                     writeText(tun2socksConfig)
@@ -562,6 +553,7 @@ class UbourVpnService : VpnService() {
             monitorJob = null
 
             try {
+                AdBlockEngine.onRulesReloaded = null
                 dnsFilterServer?.stop()
                 dnsFilterServer = null
             } catch (e: Exception) {
@@ -711,17 +703,7 @@ class UbourVpnService : VpnService() {
             ) return
             try {
                 Log.i(TAG, "Rebuilding VPN tunnel for IPv6 change: $currentTunIpv6Enabled -> $enableIpv6 (OpMode=$opMode)")
-                val udpMode = if (currentSocksPort == SingboxManager.SOCKS_PORT) "'udp'" else "'none'"
-                val tun2socksConfig = """
-                tunnel:
-                  mtu: $currentEffectiveMtu
-                socks5:
-                  port: $currentSocksPort
-                  address: 127.0.0.1
-                  udp: $udpMode
-                misc:
-                  task-stack-size: 262144
-                """.trimIndent()
+                val tun2socksConfig = buildTun2SocksConfig(currentEffectiveMtu, currentSocksPort)
                 val configFile = File(cacheDir, "tun2socks.tmp").apply {
                     writeText(tun2socksConfig)
                 }
@@ -748,20 +730,26 @@ class UbourVpnService : VpnService() {
         }
     }
 
+    private fun buildTun2SocksConfig(mtu: Int, socksPort: Int): String {
+        val udpMode = if (socksPort == SingboxManager.SOCKS_PORT) "'udp'" else "'none'"
+        return """
+        tunnel:
+          mtu: $mtu
+        socks5:
+          port: $socksPort
+          address: 127.0.0.1
+          udp: $udpMode
+        misc:
+          task-stack-size: 262144
+          read-write-timeout: 300000
+          limit-nofile: 65535
+        """.trimIndent()
+    }
+
     private fun refreshTProxyForActiveTunnel() {
         val pfd = vpnInterface ?: return
         try {
-            val udpMode = if (currentSocksPort == SingboxManager.SOCKS_PORT) "'udp'" else "'none'"
-            val tun2socksConfig = """
-            tunnel:
-              mtu: $currentEffectiveMtu
-            socks5:
-              port: $currentSocksPort
-              address: 127.0.0.1
-              udp: $udpMode
-            misc:
-              task-stack-size: 262144
-            """.trimIndent()
+            val tun2socksConfig = buildTun2SocksConfig(currentEffectiveMtu, currentSocksPort)
             val configFile = File(cacheDir, "tun2socks.tmp").apply {
                 writeText(tun2socksConfig)
             }

@@ -28,7 +28,16 @@ public class AdBlockEngineTests
                 "# Comment line",
                 "! Another comment",
                 "[Adblock Plus 2.0]",
-                "||subdomain.badsite.org^$third-party"
+                "||subdomain.badsite.org^$third-party",
+                "||important-ad.badsite.org^$important",
+                "||facebook.com^",
+                "||graph.instagram.com^",
+                "||dit.whatsapp.net^",
+                "||xy.fbcdn.net^",
+                "||hatch-chat-widget.local^",
+                "||an.facebook.com^",
+                "||ads.facebook.com^",
+                "||pixel.facebook.com^"
             });
 
             AdBlockEngine.Initialize(tempDir);
@@ -40,10 +49,25 @@ public class AdBlockEngineTests
             Assert.True(AdBlockEngine.IsDomainBlocked("googleadservices.com"));
             Assert.True(AdBlockEngine.IsDomainBlocked("telemetry.app.com"));
             Assert.True(AdBlockEngine.IsDomainBlocked("tracker.metrics.io"));
-            Assert.True(AdBlockEngine.IsDomainBlocked("subdomain.badsite.org"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("subdomain.badsite.org"));
+            Assert.True(AdBlockEngine.IsDomainBlocked("important-ad.badsite.org"));
 
-            // Whitelisted domain
+            // Protected core platforms and local domains
+            Assert.False(AdBlockEngine.IsDomainBlocked("facebook.com"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("graph.facebook.com"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("graph.instagram.com"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("dit.whatsapp.net"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("xy.fbcdn.net"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("hatch-chat-widget.local"));
+
+            // Dedicated ad subdomains remain blocked
+            Assert.True(AdBlockEngine.IsDomainBlocked("an.facebook.com"));
+            Assert.True(AdBlockEngine.IsDomainBlocked("ads.facebook.com"));
+            Assert.True(AdBlockEngine.IsDomainBlocked("pixel.facebook.com"));
+
+            // Whitelisted domain (exact and subdomain)
             Assert.False(AdBlockEngine.IsDomainBlocked("allowed.doubleclick.net"));
+            Assert.False(AdBlockEngine.IsDomainBlocked("sub.allowed.doubleclick.net"));
 
             // Clean domain
             Assert.False(AdBlockEngine.IsDomainBlocked("wikipedia.org"));

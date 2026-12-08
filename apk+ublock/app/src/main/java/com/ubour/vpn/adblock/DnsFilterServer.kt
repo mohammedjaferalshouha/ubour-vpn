@@ -129,7 +129,7 @@ class DnsFilterServer(
         }
         if (offset + 4 > data.size) return null
         val qtype = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
-        if (qtype != 28 && qtype != 65) return null // Intercept Type AAAA (28) and HTTPS/SVCB (65) when IPv6 is disabled on TUN
+        if (qtype != 28) return null // Intercept Type AAAA (28) only when IPv6 is disabled on TUN (allow HTTPS/SVCB Type 65)
         val questionLength = offset + 4
         val response = ByteBuffer.allocate(questionLength)
         response.put(data[0])
