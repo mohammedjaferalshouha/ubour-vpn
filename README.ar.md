@@ -19,11 +19,11 @@
 
 <br/>
 
-### ⚡ أزرار التحميل المباشر الفوري (الإصدار v1.6.15 — بنقرة واحدة)
+### ⚡ أزرار التحميل المباشر الفوري (أحدث إصدار — بنقرة واحدة)
 
-[![تحميل للأندرويد APK v1.6.15](https://img.shields.io/badge/تحميل_v1.6.15-نسخة_الأندرويد_APK-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk)
-[![تحميل لويندوز 64 بت v1.6.15](https://img.shields.io/badge/تحميل_v1.6.15-ويندوز_64_بت_x64-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip)
-[![تحميل لويندوز 32 بت v1.6.15](https://img.shields.io/badge/تحميل_v1.6.15-ويندوز_32_بت_x86-5C2D91?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip)
+[![تحميل أحدث نسخة للأندرويد APK](https://img.shields.io/github/v/release/mohammedjaferalshouha/ubour-vpn?style=for-the-badge&logo=android&logoColor=white&label=%D9%86%D8%B3%D8%AE%D8%A9%20%D8%A7%D9%84%D8%A3%D9%86%D8%AF%D8%B1%D9%88%D9%8A%D8%AF%20APK&color=3DDC84)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk)
+[![تحميل أحدث نسخة لويندوز 64 بت](https://img.shields.io/github/v/release/mohammedjaferalshouha/ubour-vpn?style=for-the-badge&logo=windows&logoColor=white&label=%D9%88%D9%8A%D9%86%D8%AF%D9%88%D8%B2%2064%20%D8%A8%D8%AA%20x64&color=0078D6)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip)
+[![تحميل أحدث نسخة لويندوز 32 بت](https://img.shields.io/github/v/release/mohammedjaferalshouha/ubour-vpn?style=for-the-badge&logo=windows&logoColor=white&label=%D9%88%D9%8A%D9%86%D8%AF%D9%88%D8%B2%2032%20%D8%A8%D8%AA%20x86&color=5C2D91)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip)
 [![استعراض الخريطة التفاعلية](https://img.shields.io/badge/الخريطة_التفاعلية-استكشاف_معمارية_المشروع-8A2BE2?style=for-the-badge&logo=diagram-next&logoColor=white)](https://mohammedjaferalshouha.github.io/ubour-vpn/)
 [![أرشيف جميع الإصدارات](https://img.shields.io/badge/أرشيف_الإصدارات-كافة_النسخ_السابقة-orange?style=for-the-badge&logo=github&logoColor=white)](https://github.com/mohammedjaferalshouha/ubour-vpn/releases)
 
@@ -127,13 +127,13 @@
 
 ---
 
-## 📦 جدول التحميل المباشر والحزم (v1.6.15)
+## 📦 جدول التحميل المباشر والحزم (أحدث إصدار)
 
 | المنصة | رابط التحميل المباشر | المعمارية | النوع | الحالة |
 | :--- | :--- | :--- | :--- | :--- |
-| **تطبيق أندرويد (v1.6.15)** | [📥 **تحميل الحزمة الرسمية APK**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` | حزمة التثبيت الرسمية الموقعة | موثق بنجاح ✓ |
-| **ويندوز 64 بت (v1.6.15)** | [📥 **تحميل حزمة 64 بت**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip) | `x64` (64-bit) | حزمة محمولة جاهزة للتشغيل (Win 10/11) | موثق بنجاح ✓ |
-| **ويندوز 32 بت (v1.6.15)** | [📥 **تحميل حزمة 32 بت**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip) | `x86` (32-bit) | حزمة محمولة جاهزة للتشغيل (Win 7/8/10/11) | موثق بنجاح ✓ |
+| **تطبيق أندرويد (أحدث إصدار)** | [📥 **تحميل الحزمة الرسمية APK**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-VPN-Release.apk) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` | حزمة التثبيت الرسمية الموقعة | موثق بنجاح ✓ |
+| **ويندوز 64 بت (أحدث إصدار)** | [📥 **تحميل حزمة 64 بت**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x64.zip) | `x64` (64-bit) | حزمة محمولة جاهزة للتشغيل (Win 10/11) | موثق بنجاح ✓ |
+| **ويندوز 32 بت (أحدث إصدار)** | [📥 **تحميل حزمة 32 بت**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases/latest/download/Ubour-windows-x86.zip) | `x86` (32-bit) | حزمة محمولة جاهزة للتشغيل (Win 7/8/10/11) | موثق بنجاح ✓ |
 | **الإصدارات السابقة** | [📚 **أرشيف كافة الإصدارات**](https://github.com/mohammedjaferalshouha/ubour-vpn/releases) | جميع المنصات | الأرشيف الكامل للإصدارات وسجل التغييرات | مكتمل |
 
 ---
