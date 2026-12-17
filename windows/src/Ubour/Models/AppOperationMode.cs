@@ -14,5 +14,6 @@ public enum VpnState
     DISCONNECTED,
     CONNECTING,
     CONNECTED,
+    RECONNECTING,
     DISCONNECTING
 }

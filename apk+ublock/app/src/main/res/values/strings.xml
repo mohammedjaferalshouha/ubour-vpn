@@ -161,4 +161,22 @@
     <string name="battery_prompt_ignore">تجاهل</string>
     <string name="battery_prompt_dont_show_again">عدم الإظهار مرة أخرى</string>
     <string name="warp_endpoint_active_badge">%1$s • متصل حالياً ✓</string>
+
+    <string name="settings_logs_title">السجل التشخيصي للأعطال</string>
+    <string name="settings_logs_desc">عرض أو نسخ أو تصدير سجل التشغيل والأخطاء عند مواجهة أي مشكلة</string>
+    <string name="btn_open_logs">عرض السجل التشخيصي</string>
+    <string name="dialog_logs_title">السجل التشخيصي</string>
+    <string name="logs_count_summary">عدد الأسطر المسجلة: %1$d</string>
+    <string name="logs_empty">لا توجد سجلات مسجلة حتى الآن</string>
+    <string name="btn_logs_refresh">تحديث</string>
+    <string name="btn_logs_copy">نسخ</string>
+    <string name="btn_logs_clear">مسح</string>
+    <string name="btn_logs_save">حفظ كملف</string>
+    <string name="btn_logs_share">مشاركة</string>
+    <string name="logs_copied_toast">تم نسخ السجل التشخيصي إلى الحافظة</string>
+    <string name="logs_cleared_toast">تم مسح السجل التشخيصي</string>
+    <string name="logs_saved_toast">تم حفظ ملف السجل التشخيصي بنجاح</string>
+    <string name="logs_save_failed_toast">تعذر حفظ ملف السجل التشخيصي</string>
+    <string name="logs_nothing_to_export">السجل فارغ حالياً ولا يوجد ما يتم تصديره</string>
+    <string name="logs_share_chooser">مشاركة السجل التشخيصي</string>
 </resources>

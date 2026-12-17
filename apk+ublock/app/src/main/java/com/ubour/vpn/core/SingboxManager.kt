@@ -1,7 +1,6 @@
 package com.ubour.vpn.core
 
 import android.content.Context
-import android.util.Log
 import com.ubour.vpn.warp.WarpConfig
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +33,10 @@ object SingboxManager {
 
     fun isRunning(): Boolean {
         val p = process ?: return false
+        return isProcessAliveCompat(p)
+    }
+
+    private fun isProcessAliveCompat(p: Process): Boolean {
         return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             p.isAlive
         } else {
@@ -84,9 +87,9 @@ object SingboxManager {
                 p.destroyForcibly()
             }
             process = null
-            Log.i(TAG, "Sing-box process stopped")
+            DiagnosticLogManager.i(TAG, "Sing-box process stopped")
         } catch (e: Exception) {
-            Log.e(TAG, "Error stopping Sing-box: ${e.message}")
+            DiagnosticLogManager.e(TAG, "Error stopping Sing-box: ${e.message}")
         }
     }
 
@@ -113,7 +116,7 @@ object SingboxManager {
             }
             probeProcess = null
         } catch (e: Exception) {
-            Log.w(TAG, "Error stopping Sing-box probe: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Error stopping Sing-box probe: ${e.message}")
         }
     }
 
@@ -224,7 +227,7 @@ object SingboxManager {
             Thread {
                 try {
                     val reader = startedProc.inputStream.bufferedReader()
-                    while (startedProc.isAlive) {
+                    while (isProcessAliveCompat(startedProc)) {
                         reader.readLine() ?: break
                     }
                 } catch (_: Exception) {}
@@ -233,7 +236,7 @@ object SingboxManager {
             Thread.sleep(220)
             isProbeRunning()
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start Sing-box probe process: ${e.message}", e)
+            DiagnosticLogManager.e(TAG, "Failed to start Sing-box probe process: ${e.message}", e)
             false
         }
     }
@@ -254,16 +257,18 @@ object SingboxManager {
             }
             return fallbackBinary
         }
-        Log.e(TAG, "libsingbox.so not found in nativeLibraryDir: $nativeDir")
+        DiagnosticLogManager.e(TAG, "libsingbox.so not found in nativeLibraryDir: $nativeDir")
         return null
     }
 
     private fun startProcess(context: Context, configFile: File): Boolean {
         val binaryToRun = getExecutableBinary(context)
         if (binaryToRun == null || !binaryToRun.exists()) {
-            Log.e(TAG, "No valid singbox binary found in nativeLibraryDir!")
+            DiagnosticLogManager.e(TAG, "No valid singbox binary found in nativeLibraryDir!")
             return false
         }
+
+        DiagnosticLogManager.clearRecentCoreTail()
 
         return try {
             val pb = ProcessBuilder(
@@ -274,28 +279,35 @@ object SingboxManager {
             ).directory(context.filesDir)
              .redirectErrorStream(true)
 
-            process = pb.start()
+            val startedProcess = pb.start()
+            process = startedProcess
 
             // Start log consumer thread
             Thread {
                 try {
-                    val reader = process?.inputStream?.bufferedReader()
-                    while (isRunning()) {
+                    val reader = startedProcess.inputStream?.bufferedReader()
+                    while (true) {
                         val line = reader?.readLine() ?: break
                         if (line.contains("/data/system/packages.xml: permission denied")) {
                             continue
                         }
-                        Log.w("SingboxCore", line)
+                        DiagnosticLogManager.appendCoreLine(line)
                     }
                 } catch (_: Exception) {}
             }.apply { isDaemon = true }.start()
 
             Thread.sleep(400)
             val alive = isRunning()
-            Log.i(TAG, "Sing-box process status: isAlive=$alive (Path: ${binaryToRun.absolutePath})")
+            DiagnosticLogManager.i(TAG, "Sing-box process status: isAlive=$alive (config=${configFile.name}, path=${binaryToRun.absolutePath})")
+            if (!alive) {
+                val tail = DiagnosticLogManager.getRecentCoreTail()
+                if (tail.isNotEmpty()) {
+                    DiagnosticLogManager.e(TAG, "Sing-box exited early. Last core output: ${tail.takeLast(5).joinToString(" | ")}")
+                }
+            }
             alive
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start Sing-box process: ${e.message}", e)
+            DiagnosticLogManager.e(TAG, "Failed to start Sing-box process: ${e.message}", e)
             false
         }
     }
@@ -337,7 +349,7 @@ object SingboxManager {
             put("workers", workerCount)
         }
 
-        Log.i(
+        DiagnosticLogManager.i(
             TAG,
             "Generating WARP config: endpoint=${warp.endpointHost}:${warp.endpointPort}, v4=${warp.localIpv4}, v6=${warp.localIpv6}, reserved=${warp.reserved}, adBlock=$enableAdBlock"
         )
@@ -380,8 +392,13 @@ object SingboxManager {
                 })
                 if (!enableAdBlock) {
                     put(JSONObject().apply {
+                        put("inbound", JSONArray().apply { put("socks-in") })
                         put("port", JSONArray().apply { put(53) })
                         put("action", "hijack-dns")
+                    })
+                    put(JSONObject().apply {
+                        put("port", JSONArray().apply { put(853) })
+                        put("action", "reject")
                     })
                 }
                 val sharedRules = buildRouteRules(
@@ -506,21 +523,7 @@ object SingboxManager {
                 })
             })
             put("route", JSONObject().apply {
-                put("rules", JSONArray().apply {
-                    put(JSONObject().apply {
-                        put("network", JSONArray().apply { put("udp") })
-                        put("port", JSONArray().apply { put(443) })
-                        put("action", "reject")
-                    })
-                    put(JSONObject().apply {
-                        put("port", JSONArray().apply { put(53) })
-                        put("action", "hijack-dns")
-                    })
-                    put(JSONObject().apply {
-                        put("inbound", JSONArray().apply { put("socks-in") })
-                        put("outbound", "byedpi-out")
-                    })
-                })
+                put("rules", buildVpnOnlyRouteRules())
                 put("final", "byedpi-out")
             })
         }
@@ -528,6 +531,34 @@ object SingboxManager {
         val configFile = File(context.filesDir, "singbox_vpn_only.json")
         configFile.writeText(root.toString(2))
         return configFile
+    }
+
+    internal fun buildVpnOnlyRouteRules(): JSONArray {
+        return JSONArray().apply {
+            put(JSONObject().apply {
+                put("network", JSONArray().apply { put("udp") })
+                put("port", JSONArray().apply { put(443) })
+                put("action", "reject")
+            })
+            put(JSONObject().apply {
+                put("inbound", JSONArray().apply { put("socks-in") })
+                put("port", JSONArray().apply { put(53) })
+                put("action", "hijack-dns")
+            })
+            // Reject DoT (port 853) so Android Private DNS probes fallback to port 53 without 5s direct timeouts
+            put(JSONObject().apply {
+                put("port", JSONArray().apply { put(853) })
+                put("action", "reject")
+            })
+            put(JSONObject().apply {
+                put("ip_is_private", true)
+                put("outbound", "direct")
+            })
+            put(JSONObject().apply {
+                put("inbound", JSONArray().apply { put("socks-in") })
+                put("outbound", "byedpi-out")
+            })
+        }
     }
 
     private fun generateVlessConfig(context: Context, vlessUrl: String, enableAdBlock: Boolean = true): File? {
@@ -627,12 +658,12 @@ object SingboxManager {
             configFile.writeText(root.toString(2))
             return configFile
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to parse vless URL: ${e.message}")
+            DiagnosticLogManager.e(TAG, "Failed to parse vless URL: ${e.message}")
             return null
         }
     }
 
-    private fun buildRouteRules(
+    internal fun buildRouteRules(
         enableAdBlock: Boolean,
         outboundTag: String,
         rejectQuic: Boolean = true
@@ -647,8 +678,9 @@ object SingboxManager {
             })
         }
         if (enableAdBlock) {
-            // 1. Hijack standard DNS on port 53 to our local dns-filter
+            // 1. Hijack standard DNS on port 53 strictly for tunnel inbound to our local dns-filter
             rules.put(JSONObject().apply {
+                put("inbound", JSONArray().apply { put("socks-in") })
                 put("port", JSONArray().apply { put(53) })
                 put("action", "hijack-dns")
             })
@@ -684,6 +716,11 @@ object SingboxManager {
                 put("action", "reject")
             })
         }
+        // Bypass private/LAN IP targets directly so local devices remain reachable
+        rules.put(JSONObject().apply {
+            put("ip_is_private", true)
+            put("outbound", "direct")
+        })
         // Main outbound traffic rule
         rules.put(JSONObject().apply {
             put("inbound", JSONArray().apply { put("socks-in") })

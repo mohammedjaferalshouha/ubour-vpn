@@ -1,6 +1,6 @@
 package io.github.dovecoteescapee.byedpi.core
 
-import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -22,7 +22,7 @@ class ByeDpiProxy {
     ): Int {
         val socketFd = mutex.withLock {
             if (fd >= 0) {
-                Log.w(TAG, "Proxy already running on fd $fd")
+                DiagnosticLogManager.w(TAG, "Proxy already running on fd $fd")
                 return -1
             }
 
@@ -33,7 +33,7 @@ class ByeDpiProxy {
                 else -> Tuple7(1, 2, false, false, "", true, true) // Universal Split pos 2 (100% bypass on all ISPs)
             }
 
-            Log.i(TAG, "Creating proxy socket on $ip:$port with mode=$mode, desync=$desyncMethod, http=$desyncHttp, https=$desyncHttps")
+            DiagnosticLogManager.i(TAG, "Creating proxy socket on $ip:$port with mode=$mode, desync=$desyncMethod, http=$desyncHttp, https=$desyncHttps")
             val created = jniCreateSocket(
                 ip = ip,
                 port = port,
@@ -66,21 +66,21 @@ class ByeDpiProxy {
             )
 
             if (created < 0) {
-                Log.e(TAG, "Failed to create proxy socket: $created")
+                DiagnosticLogManager.e(TAG, "Failed to create proxy socket: $created")
                 return -1
             }
             this.fd = created
             created
         }
 
-        Log.i(TAG, "Starting proxy event loop on fd $socketFd")
+        DiagnosticLogManager.i(TAG, "Starting proxy event loop on fd $socketFd")
         return jniStartProxy(socketFd)
     }
 
     suspend fun stopProxy(): Int {
         return mutex.withLock {
             if (fd < 0) return 0
-            Log.i(TAG, "Stopping proxy fd $fd")
+            DiagnosticLogManager.i(TAG, "Stopping proxy fd $fd")
             val res = jniStopProxy(fd)
             fd = -1
             res

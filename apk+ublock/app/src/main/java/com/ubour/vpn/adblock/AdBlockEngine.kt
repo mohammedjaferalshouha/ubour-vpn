@@ -2,6 +2,7 @@ package com.ubour.vpn.adblock
 
 import android.content.Context
 import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -183,17 +184,17 @@ object AdBlockEngine {
             val cachedFile = File(context.filesDir, "filters_cached.txt")
             val savedSchema = prefs.getInt(KEY_FILTER_CACHE_SCHEMA, 0)
             if (cachedFile.exists() && savedSchema < FILTER_CACHE_SCHEMA_VERSION) {
-                Log.i(TAG, "Discarding stale filters_cached.txt (schema=$savedSchema < $FILTER_CACHE_SCHEMA_VERSION)")
+                DiagnosticLogManager.i(TAG, "Discarding stale filters_cached.txt (schema=$savedSchema < $FILTER_CACHE_SCHEMA_VERSION)")
                 cachedFile.delete()
                 prefs.edit().remove("last_rules_update").apply()
             }
 
             // 3. Check if valid cached update exists in internal storage
             val inputStream: InputStream = if (cachedFile.exists() && cachedFile.length() > 0) {
-                Log.i(TAG, "Loading rules from cached storage (${cachedFile.length()} bytes)...")
+                DiagnosticLogManager.i(TAG, "Loading rules from cached storage (${cachedFile.length()} bytes)...")
                 cachedFile.inputStream()
             } else {
-                Log.i(TAG, "Loading baseline rules from assets...")
+                DiagnosticLogManager.i(TAG, "Loading baseline rules from assets...")
                 context.assets.open("filters/adblock_rules.txt")
             }
 
@@ -214,9 +215,9 @@ object AdBlockEngine {
             whiteListHashes = prepareSortedArray(whiteList)
             isInitialized = true
             onRulesReloaded?.invoke()
-            Log.i(TAG, "Successfully loaded $count rules into AdBlock Engine (Total unique domains: ${blockedHashes.size})")
+            DiagnosticLogManager.i(TAG, "Successfully loaded $count rules into AdBlock Engine (Total unique domains: ${blockedHashes.size})")
         } catch (e: Exception) {
-            Log.e(TAG, "Error initializing AdBlock Engine", e)
+            DiagnosticLogManager.e(TAG, "Error initializing AdBlock Engine", e)
         }
     }
 

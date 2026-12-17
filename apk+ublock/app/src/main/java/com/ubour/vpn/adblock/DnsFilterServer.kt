@@ -1,6 +1,7 @@
 package com.ubour.vpn.adblock
 
 import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import kotlinx.coroutines.*
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -35,6 +36,21 @@ class DnsFilterServer(
     private var tcpServerJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val dnsCache = ConcurrentHashMap<String, CachedDnsEntry>(512)
+    @Volatile
+    private var lastQueryWarnAtMs: Long = 0L
+
+    private fun warnQueryThrottled(message: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastQueryWarnAtMs >= 5000L) {
+            lastQueryWarnAtMs = now
+            DiagnosticLogManager.w(TAG, message)
+        } else {
+            try {
+                Log.w(TAG, message)
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     fun setUpstreamDns(dns: String) {
         upstreamDns = dns
@@ -67,7 +83,7 @@ class DnsFilterServer(
                 soTimeout = 2000
                 bind(bindAddress, 50)
             }
-            Log.i(TAG, "DNS Filter Server started on 127.0.0.1:$localPort UDP+TCP (Upstream: $upstreamDns:$upstreamPort, Filtering: $enableFiltering)")
+            DiagnosticLogManager.i(TAG, "DNS Filter Server started on 127.0.0.1:$localPort UDP+TCP (Upstream: $upstreamDns:$upstreamPort, Filtering: $enableFiltering)")
 
             serverJob = scope.launch {
                 val buffer = ByteArray(4096)
@@ -102,7 +118,7 @@ class DnsFilterServer(
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start DNS Filter Server", e)
+            DiagnosticLogManager.e(TAG, "Failed to start DNS Filter Server", e)
             isRunning.set(false)
         }
     }
@@ -215,7 +231,7 @@ class DnsFilterServer(
                 sendPacket(servFail, clientAddress, clientPort)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Error handling DNS query: ${e.message}")
+            warnQueryThrottled("Error handling DNS query: ${e.message}")
             val servFail = createServFailResponse(data)
             if (servFail != null) {
                 sendPacket(servFail, clientAddress, clientPort)
@@ -373,7 +389,7 @@ class DnsFilterServer(
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Error handling TCP DNS query: ${e.message}")
+            warnQueryThrottled("Error handling TCP DNS query: ${e.message}")
         }
     }
 
@@ -382,7 +398,7 @@ class DnsFilterServer(
             val packet = DatagramPacket(data, data.size, address, port)
             serverSocket?.send(packet)
         } catch (e: Exception) {
-            Log.w(TAG, "Error sending DNS response: ${e.message}")
+            warnQueryThrottled("Error sending DNS response: ${e.message}")
         }
     }
 
@@ -596,7 +612,7 @@ class DnsFilterServer(
         }
         serverSocket = null
         tcpServerSocket = null
-        Log.i(TAG, "DNS Filter Server stopped")
+        DiagnosticLogManager.i(TAG, "DNS Filter Server stopped")
     }
 
     companion object {

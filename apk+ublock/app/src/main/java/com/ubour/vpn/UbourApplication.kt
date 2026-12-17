@@ -5,11 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import com.ubour.vpn.core.DiagnosticLogManager
 
 class UbourApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLogManager.init(this)
         createNotificationChannel()
     }
 

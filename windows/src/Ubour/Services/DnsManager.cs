@@ -91,11 +91,16 @@ public static class DnsManager
     }
 
     public static bool SetCustomDns(string primaryDns, string? secondaryDns = null)
+        => SetCustomDns(primaryDns, secondaryDns, includeIpv6: true);
+
+    public static bool SetCustomDns(string primaryDns, string? secondaryDns, bool includeIpv6)
     {
         if (string.IsNullOrWhiteSpace(primaryDns)) return false;
         var (v4_1, v4_2, v6_1, v6_2) = ResolveDnsPair(primaryDns);
         if (!string.IsNullOrWhiteSpace(secondaryDns)) v4_2 = secondaryDns;
-        return ApplyDnsAddresses(v4_1, v4_2, v6_1, v6_2);
+        return includeIpv6
+            ? ApplyDnsAddresses(v4_1, v4_2, v6_1, v6_2)
+            : ApplyDnsAddresses(v4_1, v4_2);
     }
 
     public static bool NeedsDnsRestore()

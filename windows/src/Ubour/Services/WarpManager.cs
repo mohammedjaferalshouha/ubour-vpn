@@ -136,6 +136,12 @@ public static class WarpManager
         "warp_account.json"
     );
 
+    private static readonly string ProbeCacheFile = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "Ubour",
+        "warp_probe_account.json"
+    );
+
     public static readonly string[] CandidateIps = new[]
     {
         "162.159.195.1",
@@ -364,12 +370,15 @@ public static class WarpManager
         Func<WarpConfig, WarpEndpointItem, Task<(double DownloadMbps, WarpLocationInfo? Location)>>? speedAndLocationProbe = null,
         string? excludeSpeedProbeHost = null,
         int excludeSpeedProbePort = 0,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool isolateProbeIdentity = false)
     {
         WarpConfig? config = null;
         try
         {
-            config = await GetOrRegisterConfigAsync(baseDir: baseDir).ConfigureAwait(false);
+            config = isolateProbeIdentity
+                ? await GetOrRegisterProbeConfigAsync(baseDir).ConfigureAwait(false)
+                : await GetOrRegisterConfigAsync(baseDir: baseDir).ConfigureAwait(false);
         }
         catch { }
 
@@ -644,14 +653,38 @@ public static class WarpManager
         return (false, 0);
     }
 
-    public static async Task<WarpConfig> GetOrRegisterConfigAsync(string? preferredHost = null, int? preferredPort = null, string? baseDir = null)
+    public static Task<WarpConfig> GetOrRegisterConfigAsync(string? preferredHost = null, int? preferredPort = null, string? baseDir = null)
+        => GetOrRegisterConfigFromFileAsync(CacheFile, preferredHost, preferredPort, baseDir);
+
+    public static async Task<WarpConfig> GetOrRegisterProbeConfigAsync(string? baseDir = null)
     {
-        WarpConfig? config = null;
+        var probeConfig = await GetOrRegisterConfigFromFileAsync(ProbeCacheFile, null, null, baseDir).ConfigureAwait(false);
         try
         {
             if (File.Exists(CacheFile))
             {
-                string json = await File.ReadAllTextAsync(CacheFile);
+                var live = JsonSerializer.Deserialize<WarpConfig>(await File.ReadAllTextAsync(CacheFile).ConfigureAwait(false));
+                if (live != null && string.Equals(live.PrivateKey, probeConfig.PrivateKey, StringComparison.Ordinal))
+                {
+                    var (priv, pub) = GenerateCurve25519KeyPair(baseDir);
+                    probeConfig.PrivateKey = priv;
+                    probeConfig.PublicKey = pub;
+                    probeConfig.Reserved = new[] { 0, 0, 0 };
+                }
+            }
+        }
+        catch { }
+        return probeConfig;
+    }
+
+    private static async Task<WarpConfig> GetOrRegisterConfigFromFileAsync(string cachePath, string? preferredHost = null, int? preferredPort = null, string? baseDir = null)
+    {
+        WarpConfig? config = null;
+        try
+        {
+            if (File.Exists(cachePath))
+            {
+                string json = await File.ReadAllTextAsync(cachePath);
                 var cached = JsonSerializer.Deserialize<WarpConfig>(json);
                 if (cached != null && !string.IsNullOrWhiteSpace(cached.PrivateKey) && cached.Reserved != null && cached.Reserved.Length == 3 && (cached.Reserved[0] != 0 || cached.Reserved[1] != 0 || cached.Reserved[2] != 0))
                 {
@@ -666,10 +699,10 @@ public static class WarpManager
             config = await RegisterNewAccountAsync(baseDir);
             try
             {
-                string dir = Path.GetDirectoryName(CacheFile)!;
+                string dir = Path.GetDirectoryName(cachePath)!;
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 string json = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
-                await File.WriteAllTextAsync(CacheFile, json);
+                await File.WriteAllTextAsync(cachePath, json);
             }
             catch { }
         }

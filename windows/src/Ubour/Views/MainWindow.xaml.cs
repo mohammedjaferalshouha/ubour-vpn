@@ -46,11 +46,20 @@ public partial class MainWindow : Window
     private long _activeWarpLatencyMs;
     private bool _isOptimizingWarp;
     private bool _isSwitchingWarp;
+    private bool _isReconnectingWarp;
     private bool _suppressEndpointSelectionChanged;
     private CancellationTokenSource? _warpOptimizeCts;
+    private CancellationTokenSource? _warpMonitorCts;
+    private DateTime _lastWarpLiveSwitchUtc = DateTime.MinValue;
+    private static readonly TimeSpan WarpLiveSwitchCooldown = TimeSpan.FromSeconds(20);
     private string? _lastWarpEndpointStatusKey;
     private WarpPathCandidate? _lastWarpEndpointStatusCandidate;
     private string? _lastWarpEndpointStatusColor;
+
+    private readonly System.Collections.Generic.Queue<string> _pendingUiLogLines = new();
+    private readonly object _uiLogLock = new();
+    private DispatcherTimer? _uiLogFlushTimer;
+    private const int MaxUiLogChars = 120_000;
 
     private const double DefaultWindowHeight = 678;
 
@@ -346,6 +355,15 @@ public partial class MainWindow : Window
                 PowerGlowRing.Stroke = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981"));
                 PowerGlowRing.Opacity = 0.9;
                 PowerIcon.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10B981"));
+                SetModeControlsEnabled(false);
+                break;
+
+            case VpnState.RECONNECTING:
+                TxtStatusTitle.Text = LocalizationManager.Get("StatusReconnecting", lang);
+                TxtStatusDesc.Text = LocalizationManager.Get("StatusReconnectingDesc", lang);
+                PowerGlowRing.Stroke = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B"));
+                PowerGlowRing.Opacity = 0.85;
+                PowerIcon.Fill = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F59E0B"));
                 SetModeControlsEnabled(false);
                 break;
 
@@ -867,14 +885,15 @@ public partial class MainWindow : Window
             // 1. Measure the currently active tunnel through its live local proxy on port 2080
             var currentProbeTask = _singbox.ProbeWarpThroughRunningProxyAsync(2080, timeoutMs: 4500, measureSpeed: true);
 
-            // 2. Simultaneously probe WireGuard endpoints directly outside TUN (via UDP CandidateIps direct rule)
+            // 2. Simultaneously probe WireGuard endpoints directly outside TUN (with isolated probe identity)
             Task<System.Collections.Generic.List<WarpEndpointItem>>? wgScanTask = allowWireGuard
                 ? WarpManager.ScanEndpointsAsync(
                     _baseDir,
                     lang,
                     excludeSpeedProbeHost: prevWasMasque ? null : prevHost,
                     excludeSpeedProbePort: prevWasMasque ? 0 : prevPort,
-                    cancellationToken: cts.Token)
+                    cancellationToken: cts.Token,
+                    isolateProbeIdentity: true)
                 : null;
 
             // 3. Probe MASQUE directly outside TUN when eligible
@@ -997,7 +1016,11 @@ public partial class MainWindow : Window
                 }
             }
 
-            var decision = WarpFastestSelector.EvaluateSwitch(currentCandidate, candidates);
+            var decision = WarpFastestSelector.EvaluateSwitchWithCooldown(
+                currentCandidate,
+                candidates,
+                _lastWarpLiveSwitchUtc,
+                WarpLiveSwitchCooldown);
 
             if (decision.Action == WarpSwitchAction.AlreadyFastest)
             {
@@ -1040,13 +1063,17 @@ public partial class MainWindow : Window
             var (switched, restored, switchErr) = await Task.Run(async () =>
             {
                 WatchdogService.StopWatchdog();
-                _singbox.Stop();
+                // Keep Ubour-tun up in warp-block mode (zero-ms leak guard) while preparing the new path.
+                if (!await _singbox.SetWarpLeakGuardBlockedAsync(true).ConfigureAwait(false))
+                {
+                    _singbox.StartWarpLeakGuard(_baseDir);
+                }
                 _usque.Stop();
                 if (withAdBlock) _adBlock.Stop();
 
                 (bool ok, string? err) = target.IsMasque
                     ? await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: target.MasqueUseHttp2).ConfigureAwait(false)
-                    : await TryConnectWarpViaWireGuardAsync(withAdBlock, target.Host, target.Port, skipPreflight: true).ConfigureAwait(false);
+                    : await TryConnectWarpViaWireGuardAsync(withAdBlock, target.Host, target.Port, skipPreflight: target.DownloadMbps > 0).ConfigureAwait(false);
 
                 if (ok)
                 {
@@ -1059,6 +1086,11 @@ public partial class MainWindow : Window
                     return (Switched: false, Restored: false, Error: err);
                 }
 
+                if (!_singbox.IsRunning || !_singbox.IsLeakGuardActive)
+                {
+                    _singbox.StartWarpLeakGuard(_baseDir);
+                }
+
                 (bool rollbackOk, string? rollbackErr) = prevWasMasque
                     ? await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: prevMasqueHttp2).ConfigureAwait(false)
                     : await TryConnectWarpViaWireGuardAsync(withAdBlock, prevHost, prevPort, skipPreflight: true).ConfigureAwait(false);
@@ -1068,6 +1100,7 @@ public partial class MainWindow : Window
 
             if (switched)
             {
+                _lastWarpLiveSwitchUtc = DateTime.UtcNow;
                 if (!target.IsMasque)
                 {
                     _settings.WarpEndpointHost = target.Host;
@@ -1162,7 +1195,7 @@ public partial class MainWindow : Window
 
     private void CardMode_Click(object sender, MouseButtonEventArgs e)
     {
-        if (_currentState == VpnState.CONNECTED || _currentState == VpnState.CONNECTING || _isOptimizingWarp)
+        if (_currentState == VpnState.CONNECTED || _currentState == VpnState.CONNECTING || _currentState == VpnState.RECONNECTING || _isOptimizingWarp)
         {
             string notice = LocalizationManager.Get("LockNotice", _settings.Language);
             MessageBox.Show(this, notice, LocalizationManager.Get("AppName", _settings.Language), MessageBoxButton.OK, MessageBoxImage.Information);
@@ -1189,9 +1222,10 @@ public partial class MainWindow : Window
             }
             await StartConnectionAsync();
         }
-        else if (_currentState == VpnState.CONNECTED)
+        else if (_currentState == VpnState.CONNECTED || _currentState == VpnState.RECONNECTING)
         {
             CancelWarpOptimization();
+            StopWarpHealthMonitor();
             await StopConnectionAsync();
         }
     }
@@ -1277,9 +1311,20 @@ public partial class MainWindow : Window
                             return false;
                         }
 
+                        bool sbOk = _singbox.StartAdBlockOnly(_baseDir);
+                        if (!sbOk || !_singbox.VerifyRunning(2080, 2500))
+                        {
+                            failureReason = "فشل تشغيل محرك التوجيه sing-box على المنفذ 2080";
+                            _singbox.Stop();
+                            _adBlock.Stop();
+                            _goodbyeDpi.Stop();
+                            return false;
+                        }
+
                         if (!DnsManager.SetLocalDns())
                         {
                             failureReason = "تعذر تطبيق DNS المحلي على جميع واجهات الشبكة";
+                            _singbox.Stop();
                             _adBlock.Stop();
                             _goodbyeDpi.Stop();
                             DnsManager.RestoreDns();
@@ -1361,6 +1406,11 @@ public partial class MainWindow : Window
             _currentState = VpnState.CONNECTED;
             _statsTimer?.Start();
             WatchdogService.StartWatchdog(_singbox?.OwnedProcess, _usque?.OwnedProcess, _goodbyeDpi?.OwnedProcess);
+            if (_settings.SelectedMode == AppOperationMode.WARP_AND_ADBLOCK)
+            {
+                _lastWarpLiveSwitchUtc = DateTime.UtcNow;
+                StartWarpHealthMonitor();
+            }
         }
         else
         {
@@ -1528,7 +1578,7 @@ public partial class MainWindow : Window
 
             var (ok, err) = await FinalizeWarpTunnelAsync(
                 withAdBlock: withAdBlock,
-                adBlockUpstreamSocksPort: null,
+                adBlockUpstreamSocksPort: withAdBlock ? 2080 : null,
                 startSingbox: () => _singbox.StartWarp(_baseDir, warpConfig, enableAdBlock: withAdBlock)
             ).ConfigureAwait(false);
 
@@ -1601,7 +1651,7 @@ public partial class MainWindow : Window
                 return (false, "تعذر تطبيق DNS المحلي على جميع واجهات الشبكة");
             }
         }
-        else if (!DnsManager.SetCustomDns("1.1.1.1"))
+        else if (!DnsManager.SetCustomDns("1.1.1.1", secondaryDns: null, includeIpv6: SingboxManager.IsIpv6Supported()))
         {
             _singbox.Stop();
             DnsManager.RestoreDns();
@@ -1611,9 +1661,198 @@ public partial class MainWindow : Window
         return (true, null);
     }
 
+    private void StartWarpHealthMonitor()
+    {
+        StopWarpHealthMonitor();
+        var cts = new CancellationTokenSource();
+        _warpMonitorCts = cts;
+
+        _ = Task.Run(async () =>
+        {
+            int tick = 0;
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    await Task.Delay(4000, cts.Token).ConfigureAwait(false);
+                    if (cts.IsCancellationRequested) break;
+
+                    if (_currentState != VpnState.CONNECTED ||
+                        _settings.SelectedMode != AppOperationMode.WARP_AND_ADBLOCK ||
+                        _isOptimizingWarp ||
+                        _isSwitchingWarp ||
+                        _isReconnectingWarp)
+                    {
+                        continue;
+                    }
+
+                    bool processDead = !_singbox.IsRunning || (_activeWarpIsMasque && !_usque.IsRunning);
+                    if (processDead)
+                    {
+                        AppLogger.Warn("[WARP] Managed tunnel process exited unexpectedly; starting leak-protected recovery...");
+                        await RecoverWarpTunnelAsync(cts.Token).ConfigureAwait(false);
+                        tick = 0;
+                        continue;
+                    }
+
+                    tick++;
+                    if (tick % 5 == 0)
+                    {
+                        var probe = await _singbox.ProbeWarpThroughRunningProxyAsync(2080, timeoutMs: 4000, measureSpeed: false).ConfigureAwait(false);
+                        if (probe.Success || cts.IsCancellationRequested) continue;
+                        if (_currentState != VpnState.CONNECTED || _isOptimizingWarp || _isSwitchingWarp || _isReconnectingWarp) continue;
+
+                        await Task.Delay(2000, cts.Token).ConfigureAwait(false);
+                        if (cts.IsCancellationRequested || _currentState != VpnState.CONNECTED || _isOptimizingWarp || _isSwitchingWarp || _isReconnectingWarp) continue;
+
+                        var confirm = await _singbox.ProbeWarpThroughRunningProxyAsync(2080, timeoutMs: 4000, measureSpeed: false).ConfigureAwait(false);
+                        if (!confirm.Success && !cts.IsCancellationRequested &&
+                            _currentState == VpnState.CONNECTED && !_isOptimizingWarp && !_isSwitchingWarp && !_isReconnectingWarp)
+                        {
+                            AppLogger.Warn($"[WARP] Live tunnel health check failed ({confirm.ErrorMessage}); starting leak-protected recovery...");
+                            await RecoverWarpTunnelAsync(cts.Token).ConfigureAwait(false);
+                            tick = 0;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppLogger.Warn($"[WARP] Health monitor stopped: {ex.Message}");
+            }
+        }, cts.Token);
+    }
+
+    private void StopWarpHealthMonitor()
+    {
+        var cts = Interlocked.Exchange(ref _warpMonitorCts, null);
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+        _isReconnectingWarp = false;
+    }
+
+    private async Task RecoverWarpTunnelAsync(CancellationToken ct)
+    {
+        if (_isReconnectingWarp || ct.IsCancellationRequested) return;
+        _isReconnectingWarp = true;
+
+        bool prevWasMasque = _activeWarpIsMasque;
+        bool prevMasqueHttp2 = _activeWarpMasqueHttp2;
+        string prevHost = string.IsNullOrWhiteSpace(_activeWarpEndpointHost) ? _settings.WarpEndpointHost : _activeWarpEndpointHost;
+        int prevPort = _activeWarpEndpointPort > 0 ? _activeWarpEndpointPort : _settings.WarpEndpointPort;
+        bool withAdBlock = _settings.WarpEnableAdBlock;
+
+        try
+        {
+            _currentState = VpnState.RECONNECTING;
+            await Dispatcher.InvokeAsync(UpdateStatusUI);
+
+            WatchdogService.StopWatchdog();
+
+            // Engage leak guard immediately before stopping or probing anything.
+            if (!_singbox.IsRunning || !await _singbox.SetWarpLeakGuardBlockedAsync(true).ConfigureAwait(false))
+            {
+                _singbox.StartWarpLeakGuard(_baseDir);
+            }
+
+            int[] retryDelaysMs = { 1000, 3000, 5000 };
+            bool recovered = false;
+
+            for (int attempt = 0; attempt < retryDelaysMs.Length && !ct.IsCancellationRequested; attempt++)
+            {
+                await Task.Delay(retryDelaysMs[attempt], ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+
+                _usque.Stop();
+                if (withAdBlock) _adBlock.Stop();
+
+                AppLogger.Info($"[WARP] Auto-reconnect attempt {attempt + 1}/{retryDelaysMs.Length}...");
+
+                bool ok = false;
+                if (attempt == 0)
+                {
+                    if (prevWasMasque)
+                    {
+                        var r = await TryConnectWarpViaMasqueAsync(withAdBlock, useHttp2: prevMasqueHttp2).ConfigureAwait(false);
+                        ok = r.Success;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(prevHost) && prevPort > 0)
+                    {
+                        var r = await TryConnectWarpViaWireGuardAsync(withAdBlock, prevHost, prevPort, skipPreflight: false).ConfigureAwait(false);
+                        ok = r.Success;
+                    }
+                }
+
+                if (!ok && !ct.IsCancellationRequested)
+                {
+                    if (!_singbox.IsRunning || !_singbox.IsLeakGuardActive)
+                    {
+                        _singbox.StartWarpLeakGuard(_baseDir);
+                    }
+                    var fallback = await StartWarpConnectionAsync(withAdBlock).ConfigureAwait(false);
+                    ok = fallback.Success;
+                }
+
+                if (ok)
+                {
+                    recovered = true;
+                    break;
+                }
+
+                // Keep Ubour-tun in leak-guard state between retries if FinalizeWarpTunnelAsync stopped sing-box.
+                if (!ct.IsCancellationRequested && (!_singbox.IsRunning || !_singbox.IsLeakGuardActive))
+                {
+                    _singbox.StartWarpLeakGuard(_baseDir);
+                }
+            }
+
+            if (ct.IsCancellationRequested) return;
+
+            if (recovered)
+            {
+                _lastWarpLiveSwitchUtc = DateTime.UtcNow;
+                _currentState = VpnState.CONNECTED;
+                WatchdogService.StartWatchdog(_singbox?.OwnedProcess, _usque?.OwnedProcess, _goodbyeDpi?.OwnedProcess);
+                AppLogger.Info("[WARP] Tunnel recovered automatically.");
+                await Dispatcher.InvokeAsync(UpdateStatusUI);
+            }
+            else
+            {
+                AppLogger.Error("[WARP] Auto-reconnect exhausted all attempts; restoring normal network and notifying user.");
+                await Dispatcher.InvokeAsync(async () =>
+                {
+                    StopWarpHealthMonitor();
+                    await StopConnectionAsync();
+                    string lang = _settings.Language;
+                    string title = LocalizationManager.Get("WarpReconnectFailedTitle", lang);
+                    string body = LocalizationManager.Get("WarpReconnectFailedBody", lang);
+                    if (_notifyIcon != null)
+                    {
+                        _notifyIcon.ShowBalloonTip(4000, title, body, System.Windows.Forms.ToolTipIcon.Warning);
+                    }
+                    MessageBox.Show(this, body, title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                });
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"[WARP] Auto-reconnect error: {ex.Message}");
+        }
+        finally
+        {
+            _isReconnectingWarp = false;
+        }
+    }
+
     private async Task StopConnectionAsync()
     {
         CancelWarpOptimization();
+        StopWarpHealthMonitor();
         _currentState = VpnState.DISCONNECTING;
         UpdateStatusUI();
 
@@ -1841,7 +2080,9 @@ public partial class MainWindow : Window
         if (Interlocked.Exchange(ref _isExiting, 1) == 1) return;
 
         CancelWarpOptimization();
+        StopWarpHealthMonitor();
         try { _statsTimer?.Stop(); } catch { }
+        try { _uiLogFlushTimer?.Stop(); } catch { }
         ResetActiveWarpState();
 
         try
@@ -1874,23 +2115,63 @@ public partial class MainWindow : Window
 
     private void SetupLogsListener()
     {
+        _uiLogFlushTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(150)
+        };
+        _uiLogFlushTimer.Tick += (_, _) => FlushPendingUiLogs();
+
         AppLogger.OnLogAdded += (line) =>
         {
-            if (LogsOverlay != null && LogsOverlay.Visibility == Visibility.Visible)
+            if (_isExiting != 0 || !_isLogsOverlayVisibleSnapshot) return;
+            lock (_uiLogLock)
             {
-                Dispatcher.BeginInvoke(() =>
+                if (_pendingUiLogLines.Count >= 500)
                 {
-                    TxtLogs.AppendText(line + Environment.NewLine);
-                    TxtLogs.ScrollToEnd();
-                });
+                    _pendingUiLogLines.Dequeue();
+                }
+                _pendingUiLogLines.Enqueue(line);
             }
         };
     }
 
+    private volatile bool _isLogsOverlayVisibleSnapshot;
+
+    private void FlushPendingUiLogs()
+    {
+        if (LogsOverlay == null || LogsOverlay.Visibility != Visibility.Visible) return;
+
+        string chunk;
+        lock (_uiLogLock)
+        {
+            if (_pendingUiLogLines.Count == 0) return;
+            var sb = new System.Text.StringBuilder();
+            while (_pendingUiLogLines.Count > 0)
+            {
+                sb.AppendLine(_pendingUiLogLines.Dequeue());
+            }
+            chunk = sb.ToString();
+        }
+
+        TxtLogs.AppendText(chunk);
+        if (TxtLogs.Text.Length > MaxUiLogChars)
+        {
+            TxtLogs.Text = TxtLogs.Text[^MaxUiLogChars..];
+        }
+        TxtLogs.ScrollToEnd();
+    }
+
     private void BtnLogs_Click(object sender, MouseButtonEventArgs e)
     {
-        TxtLogs.Text = AppLogger.GetAllLogs();
+        lock (_uiLogLock)
+        {
+            _pendingUiLogLines.Clear();
+        }
+        string all = AppLogger.GetAllLogs();
+        TxtLogs.Text = all.Length > MaxUiLogChars ? all[^MaxUiLogChars..] : all;
         LogsOverlay.Visibility = Visibility.Visible;
+        _isLogsOverlayVisibleSnapshot = true;
+        _uiLogFlushTimer?.Start();
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
             TxtLogs.CaretIndex = TxtLogs.Text.Length;
@@ -1900,6 +2181,12 @@ public partial class MainWindow : Window
 
     private void BtnCloseLogs_Click(object sender, MouseButtonEventArgs e)
     {
+        _isLogsOverlayVisibleSnapshot = false;
+        _uiLogFlushTimer?.Stop();
+        lock (_uiLogLock)
+        {
+            _pendingUiLogLines.Clear();
+        }
         LogsOverlay.Visibility = Visibility.Collapsed;
     }
 
@@ -1940,6 +2227,10 @@ public partial class MainWindow : Window
 
     private void BtnClearLogs_Click(object sender, RoutedEventArgs e)
     {
+        lock (_uiLogLock)
+        {
+            _pendingUiLogLines.Clear();
+        }
         AppLogger.Clear();
         TxtLogs.Clear();
     }

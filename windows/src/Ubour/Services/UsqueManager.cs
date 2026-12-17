@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Threading;
@@ -265,7 +266,7 @@ public sealed class UsqueManager : IDisposable
         int port = GetFreeLocalPort();
         string endpointHost = ReadEndpointHost(cfgPath, useHttp2);
         string http2Arg = useHttp2 ? " --http2" : "";
-        string args = $"-c \"{cfgPath}\" socks -b 127.0.0.1 -p {port} -d {dnsServer} --always-reconnect{http2Arg}";
+        string args = $"-c \"{cfgPath}\" socks -b 127.0.0.1 -p {port} -d {dnsServer} --keepalive-period 20s --always-reconnect{http2Arg}";
 
         _connectedToMasque = false;
         _startupError = null;
@@ -532,12 +533,9 @@ public sealed class UsqueManager : IDisposable
             {
                 try
                 {
-                    using var client = new TcpClient();
-                    var connectTask = client.ConnectAsync(IPAddress.Loopback, port);
-                    if (await Task.WhenAny(connectTask, Task.Delay(150)).ConfigureAwait(false) == connectTask && client.Connected)
-                    {
-                        portReady = true;
-                    }
+                    portReady = IPGlobalProperties.GetIPGlobalProperties()
+                        .GetActiveTcpListeners()
+                        .Any(ep => ep.Port == port);
                 }
                 catch { }
             }

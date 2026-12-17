@@ -30,6 +30,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -42,6 +43,7 @@ import com.ubour.vpn.UbourApplication
 import com.ubour.vpn.adblock.AdBlockEngine
 import com.ubour.vpn.adblock.FilterUpdateService
 import com.ubour.vpn.core.AppOperationMode
+import com.ubour.vpn.core.DiagnosticLogManager
 import com.ubour.vpn.core.SingboxManager
 import com.ubour.vpn.core.TrafficStats
 import com.ubour.vpn.core.VpnState
@@ -49,6 +51,7 @@ import com.ubour.vpn.core.VpnStateManager
 import com.ubour.vpn.databinding.ActivityMainBinding
 import com.ubour.vpn.databinding.DialogAppsSelectorBinding
 import com.ubour.vpn.databinding.DialogBatteryPromptBinding
+import com.ubour.vpn.databinding.DialogLogsBinding
 import com.ubour.vpn.databinding.DialogSettingsBinding
 import com.ubour.vpn.databinding.DialogUpdateBinding
 import com.ubour.vpn.databinding.DialogWarpEndpointsBinding
@@ -90,6 +93,22 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.notification_permission_required, Toast.LENGTH_SHORT).show()
         } else if (shouldShowBatteryPrompt() && batteryPromptDialog?.isShowing == true) {
             postBatteryOptimizationNotification()
+        }
+    }
+
+    private val saveDiagnosticLogLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(DiagnosticLogManager.buildExportText(this).toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+            Toast.makeText(this, R.string.logs_saved_toast, Toast.LENGTH_SHORT).show()
+        } catch (ex: Exception) {
+            DiagnosticLogManager.e("MainActivity", "Failed to save diagnostic log file: ${ex.message}", ex)
+            Toast.makeText(this, R.string.logs_save_failed_toast, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1142,6 +1161,11 @@ class MainActivity : AppCompatActivity() {
             showVlessConfigDialog()
         }
 
+        // Diagnostic Logs Viewer
+        dialogBinding.btnViewDiagnosticLogs.setOnClickListener {
+            showDiagnosticLogsDialog()
+        }
+
         fun updateBatteryUI() {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             val isExempted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -1177,6 +1201,80 @@ class MainActivity : AppCompatActivity() {
             if (selectedPosition in dnsIps.indices) {
                 prefs.edit().putString("selected_dns", dnsIps[selectedPosition]).apply()
             }
+            dialog.dismiss()
+        }
+
+        dialog.show()
+    }
+
+    private fun showDiagnosticLogsDialog() {
+        val logBinding = DialogLogsBinding.inflate(layoutInflater)
+        val dialog = AlertDialog.Builder(this)
+            .setView(logBinding.root)
+            .create()
+
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+
+        fun renderLogs(scrollToEnd: Boolean = true) {
+            val count = DiagnosticLogManager.getLineCount()
+            val formatted = DiagnosticLogManager.buildExportText(this)
+            logBinding.tvLogsSummary.text = if (count > 0) {
+                getString(R.string.logs_count_summary, count)
+            } else {
+                getString(R.string.logs_empty)
+            }
+            logBinding.tvLogContent.text = formatted
+            if (scrollToEnd) {
+                logBinding.svLogs.post {
+                    logBinding.svLogs.fullScroll(View.FOCUS_DOWN)
+                }
+            }
+        }
+
+        renderLogs(scrollToEnd = true)
+
+        logBinding.btnRefreshLogs.setOnClickListener {
+            renderLogs(scrollToEnd = true)
+        }
+
+        logBinding.btnCopyLogs.setOnClickListener {
+            val text = DiagnosticLogManager.buildExportText(this)
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Ubour Diagnostic Log", text))
+            Toast.makeText(this, R.string.logs_copied_toast, Toast.LENGTH_SHORT).show()
+        }
+
+        logBinding.btnClearLogs.setOnClickListener {
+            DiagnosticLogManager.clearLogs()
+            renderLogs(scrollToEnd = true)
+            Toast.makeText(this, R.string.logs_cleared_toast, Toast.LENGTH_SHORT).show()
+        }
+
+        logBinding.btnSaveLogs.setOnClickListener {
+            if (DiagnosticLogManager.getLineCount() == 0) {
+                Toast.makeText(this, R.string.logs_nothing_to_export, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            saveDiagnosticLogLauncher.launch(DiagnosticLogManager.suggestedExportFileName())
+        }
+
+        logBinding.btnShareLogs.setOnClickListener {
+            val file = DiagnosticLogManager.prepareShareFile(this)
+            if (file == null || !file.exists()) {
+                Toast.makeText(this, R.string.logs_save_failed_toast, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, getString(R.string.logs_share_chooser)))
+        }
+
+        logBinding.btnCloseLogs.setOnClickListener {
             dialog.dismiss()
         }
 

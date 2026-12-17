@@ -28,6 +28,7 @@ public partial class App : System.Windows.Application
             catch { }
         });
 
+        SessionEnding += (s, ev) => GlobalCleanup();
         AppDomain.CurrentDomain.ProcessExit += (s, ev) => GlobalCleanup();
         AppDomain.CurrentDomain.UnhandledException += (s, ev) => GlobalCleanup();
     }

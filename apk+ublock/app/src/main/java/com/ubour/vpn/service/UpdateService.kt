@@ -2,7 +2,7 @@ package com.ubour.vpn.service
 
 import com.ubour.vpn.BuildConfig
 import android.content.Context
-import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -110,7 +110,7 @@ object UpdateService {
                 )
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error checking update: ${e.message}")
+            DiagnosticLogManager.e(TAG, "Error checking update: ${e.message}")
             UpdateInfo(false, currentVer, null, null, null)
         }
     }

@@ -417,9 +417,116 @@ public class SingboxManagerTests
             }
             else
             {
-                Assert.Contains("\"type\": \"tcp\"", json);
+                Assert.Contains("\"type\": \"https\"", json);
                 Assert.Contains("dns-remote", json);
             }
+
+            string baseDir = TestPackagePaths.GetWindowsX64PackageDirectory();
+            string exePath = Path.Combine(baseDir, "engine", "x86_64", "sing-box.exe");
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = $"check -c \"{configPath}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            Assert.NotNull(proc);
+            string stderr = proc.StandardError.ReadToEnd();
+            Assert.True(proc.WaitForExit(10000));
+            Assert.True(proc.ExitCode == 0, stderr);
+        }
+        finally
+        {
+            try { Directory.Delete(testDirectory, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SingboxManager_GenerateWarpConfig_EnforcesPrivateIpBypassMtuKeepaliveAndTunnelIsolation()
+    {
+        string testDirectory = Path.Combine(Path.GetTempPath(), "UbourTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(testDirectory);
+        var manager = new SingboxManager();
+        var warpConfig = new WarpConfig
+        {
+            LocalIpv4 = "172.16.0.2/32",
+            LocalIpv6 = "2606:4700:110:8f68:da91:a9d3:26d6:7b7d/128",
+            PrivateKey = "aGVsbG93b3JsZGhlbGxvd29ybGRoZWxsb3dvcmxkMQ==",
+            PeerPublicKey = "bm90YXJlYWxrZXlub3RhcmVhbGtleW5vdGFyZWFsMQ==",
+            EndpointHost = "162.159.195.1",
+            EndpointPort = 4500,
+            Reserved = new[] { 1, 2, 3 }
+        };
+
+        try
+        {
+            var generateInternal = typeof(SingboxManager).GetMethod("GenerateWarpConfigInternal", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(generateInternal);
+            string? configPath = generateInternal.Invoke(manager, new object?[] { warpConfig, false, testDirectory, 19191 }) as string;
+            Assert.NotNull(configPath);
+
+            string json = File.ReadAllText(configPath);
+            Assert.Contains("\"mtu\": 1280", json);
+            Assert.Contains("\"persistent_keepalive_interval\": 25", json);
+            Assert.Contains("\"ip_is_private\": true", json);
+            Assert.Contains("\"route_exclude_address\"", json);
+            Assert.Contains("192.168.0.0/16", json);
+            Assert.Contains("162.159.198.0/24", json);
+            Assert.Contains("\"clash_api\"", json);
+            Assert.Contains("\"warp-out\"", json);
+            Assert.Contains("\"warp-block\"", json);
+            Assert.True(json.IndexOf("hijack-dns", StringComparison.Ordinal) < json.IndexOf("ip_is_private", StringComparison.Ordinal),
+                "DNS hijack must precede ip_is_private so 172.19.0.2:53 stays intercepted.");
+
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var firstRule = doc.RootElement.GetProperty("route").GetProperty("rules")[0];
+            Assert.Equal("hijack-dns", firstRule.GetProperty("action").GetString());
+            Assert.Contains("tun-in", firstRule.GetProperty("inbound").ToString());
+
+            string baseDir = TestPackagePaths.GetWindowsX64PackageDirectory();
+            string exePath = Path.Combine(baseDir, "engine", "x86_64", "sing-box.exe");
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = $"check -c \"{configPath}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            Assert.NotNull(proc);
+            string stderr = proc.StandardError.ReadToEnd();
+            Assert.True(proc.WaitForExit(10000));
+            Assert.True(proc.ExitCode == 0, stderr);
+        }
+        finally
+        {
+            try { Directory.Delete(testDirectory, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SingboxManager_GenerateWarpLeakGuardConfig_PassesSingboxCheckAndRejectsNonProbeTraffic()
+    {
+        string testDirectory = Path.Combine(Path.GetTempPath(), "UbourTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(testDirectory);
+        var manager = new SingboxManager();
+
+        try
+        {
+            var generate = typeof(SingboxManager).GetMethod("GenerateWarpLeakGuardConfig", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(generate);
+            string? configPath = generate.Invoke(manager, new object?[] { testDirectory }) as string;
+            Assert.NotNull(configPath);
+
+            string json = File.ReadAllText(configPath);
+            Assert.Contains("\"ip_is_private\": true", json);
+            Assert.Contains("Ubour.exe", json);
+            Assert.Contains("usque.exe", json);
+            Assert.Contains("sing-box.exe", json);
+            Assert.Contains("\"action\": \"reject\"", json);
 
             string baseDir = TestPackagePaths.GetWindowsX64PackageDirectory();
             string exePath = Path.Combine(baseDir, "engine", "x86_64", "sing-box.exe");

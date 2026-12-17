@@ -108,6 +108,41 @@ public static class WatchdogService
             sb.Append("& sc.exe delete $svc | Out-Null }");
         }
 
+        // Restore Windows system proxy and DNS snapshots if the app was force-terminated before normal cleanup.
+        sb.Append("; $stateDir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Ubour\\system-state'; ");
+        sb.Append("$proxyFile=Join-Path $stateDir 'proxy.json'; ");
+        sb.Append("if (Test-Path $proxyFile) { try { ");
+        sb.Append("$psnap=Get-Content -LiteralPath $proxyFile -Raw | ConvertFrom-Json; ");
+        sb.Append("$regPath='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; ");
+        sb.Append("$cur=Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue; ");
+        sb.Append("if ($cur -and [int]$cur.ProxyEnable -eq 1 -and ([string]$cur.ProxyServer -ieq [string]$psnap.AppliedServer)) { ");
+        sb.Append("function Restore-RegVal($name,$v) { ");
+        sb.Append("if (-not $v -or -not $v.Exists) { Remove-ItemProperty -LiteralPath $regPath -Name $name -ErrorAction SilentlyContinue; return }; ");
+        sb.Append("$k=[Microsoft.Win32.RegistryValueKind]([int]$v.Kind); ");
+        sb.Append("$val=switch ([int]$v.Kind) { 4 { [int]$v.Value } 11 { [long]$v.Value } 3 { [Convert]::FromBase64String([string]$v.Value) } 7 { [string[]](([string]$v.Value) -split \"`n\") } default { if ($null -ne $v.Value) { [string]$v.Value } else { '' } } }; ");
+        sb.Append("[Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',$name,$val,$k) }; ");
+        sb.Append("Restore-RegVal 'ProxyEnable' $psnap.ProxyEnable; Restore-RegVal 'ProxyServer' $psnap.ProxyServer; ");
+        sb.Append("Add-Type -MemberDefinition '[DllImport(\"wininet.dll\")] public static extern bool InternetSetOption(IntPtr h,int o,IntPtr b,int l);' -Name 'WinInetN' -Namespace 'UbourWd' -ErrorAction SilentlyContinue; ");
+        sb.Append("[UbourWd.WinInetN]::InternetSetOption([IntPtr]::Zero,39,[IntPtr]::Zero,0) | Out-Null; ");
+        sb.Append("[UbourWd.WinInetN]::InternetSetOption([IntPtr]::Zero,37,[IntPtr]::Zero,0) | Out-Null }; ");
+        sb.Append("Remove-Item -LiteralPath $proxyFile -Force -ErrorAction SilentlyContinue } catch {} }; ");
+        sb.Append("$dnsFile=Join-Path $stateDir 'dns.json'; ");
+        sb.Append("if (Test-Path $dnsFile) { try { ");
+        sb.Append("$snaps=@(Get-Content -LiteralPath $dnsFile -Raw | ConvertFrom-Json); $failed=@(); ");
+        sb.Append("function Restore-Fam($alias,$fam,$srvs,$dhcp) { ");
+        sb.Append("if ($dhcp) { & netsh.exe interface $fam set dnsservers name=\"$alias\" source=dhcp | Out-Null; return ($LASTEXITCODE -eq 0) }; ");
+        sb.Append("$arr=@($srvs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }); ");
+        sb.Append("if ($arr.Count -eq 0) { & netsh.exe interface $fam set dnsservers name=\"$alias\" source=static address=none validate=no | Out-Null; return ($LASTEXITCODE -eq 0) }; ");
+        sb.Append("& netsh.exe interface $fam set dnsservers name=\"$alias\" source=static address=\"$($arr[0])\" validate=no | Out-Null; ");
+        sb.Append("if ($LASTEXITCODE -ne 0) { return $false }; ");
+        sb.Append("for ($idx=1; $idx -lt $arr.Count; $idx++) { & netsh.exe interface $fam add dnsservers name=\"$alias\" address=\"$($arr[$idx])\" index=$($idx+1) validate=no | Out-Null; if ($LASTEXITCODE -ne 0) { return $false } }; ");
+        sb.Append("return $true }; ");
+        sb.Append("foreach ($s in $snaps) { if (-not $s -or [string]::IsNullOrWhiteSpace($s.Alias)) { continue }; ");
+        sb.Append("$r4=Restore-Fam ([string]$s.Alias) 'ipv4' $s.V4 ([bool]$s.V4Dhcp); $r6=Restore-Fam ([string]$s.Alias) 'ipv6' $s.V6 ([bool]$s.V6Dhcp); ");
+        sb.Append("if (-not ($r4 -and $r6)) { $failed+=$s } }; ");
+        sb.Append("if ($failed.Count -eq 0) { Remove-Item -LiteralPath $dnsFile -Force -ErrorAction SilentlyContinue } else { ConvertTo-Json -InputObject @($failed) -Compress | Set-Content -LiteralPath $dnsFile -Encoding UTF8 }; ");
+        sb.Append("& ipconfig.exe /flushdns | Out-Null } catch {} }");
+
         return sb.ToString();
     }
 

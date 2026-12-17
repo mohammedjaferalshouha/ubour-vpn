@@ -17,13 +17,13 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.ubour.vpn.R
 import com.ubour.vpn.UbourApplication
 import com.ubour.vpn.adblock.AdBlockEngine
 import com.ubour.vpn.adblock.DnsFilterServer
 import com.ubour.vpn.core.AppOperationMode
+import com.ubour.vpn.core.DiagnosticLogManager
 import com.ubour.vpn.core.SingboxManager
 import com.ubour.vpn.core.VpnState
 import com.ubour.vpn.core.VpnStateManager
@@ -92,6 +92,16 @@ class UbourVpnService : VpnService() {
     private var currentSocksPort: Int = 1080
     private var currentEffectiveDns: String = DEFAULT_DNS
     private var currentSessionOpMode: AppOperationMode = AppOperationMode.WARP_AND_ADBLOCK
+    @Volatile
+    private var lastObservedRxBytes: Long = 0L
+    @Volatile
+    private var lastObservedTxBytes: Long = 0L
+    @Volatile
+    private var lastRxAdvanceMs: Long = 0L
+    @Volatile
+    private var txStalledSinceMs: Long = 0L
+    @Volatile
+    private var lastSteadyProbeMs: Long = 0L
     private val warpProbeBaseClient by lazy {
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
@@ -152,14 +162,32 @@ class UbourVpnService : VpnService() {
             return START_STICKY
         }
 
+        val isSystemAutoStart = (intent == null || action == SERVICE_INTERFACE)
+        if (isSystemAutoStart && prepare(this) != null) {
+            DiagnosticLogManager.w(TAG, "System VPN start skipped: VPN permission not granted")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         userStopRequested = false
         cancelWarpDisconnectAlertNotification()
 
-        val mode = intent?.getIntExtra(EXTRA_MODE, 1) ?: 1
-        val dnsServer = intent?.getStringExtra(EXTRA_DNS) ?: DEFAULT_DNS
-        val opModeOrdinal = intent?.getIntExtra(EXTRA_OP_MODE, AppOperationMode.WARP_AND_ADBLOCK.ordinal) ?: AppOperationMode.WARP_AND_ADBLOCK.ordinal
+        val prefs = getSharedPreferences("ubour_settings", Context.MODE_PRIVATE)
+        val savedBypassMode = prefs.getInt("bypass_mode", 1)
+        val savedDns = prefs.getString("selected_dns", DEFAULT_DNS) ?: DEFAULT_DNS
+        val savedOpModeOrdinal = prefs.getInt("op_mode", AppOperationMode.WARP_AND_ADBLOCK.ordinal)
+        val savedAdBlockEnabled = prefs.getBoolean("adblock_enabled", true)
+
+        val mode = if (isSystemAutoStart) savedBypassMode else intent?.getIntExtra(EXTRA_MODE, savedBypassMode) ?: savedBypassMode
+        val dnsServer = if (isSystemAutoStart) savedDns else intent?.getStringExtra(EXTRA_DNS) ?: savedDns
+        val opModeOrdinal = if (isSystemAutoStart) savedOpModeOrdinal else intent?.getIntExtra(EXTRA_OP_MODE, savedOpModeOrdinal) ?: savedOpModeOrdinal
         val opMode = AppOperationMode.values().getOrElse(opModeOrdinal) { AppOperationMode.WARP_AND_ADBLOCK }
-        val isAdBlockEnabled = intent?.getBooleanExtra(EXTRA_ADBLOCK_ENABLED, true) ?: true
+        val isAdBlockEnabled = if (isSystemAutoStart) savedAdBlockEnabled else intent?.getBooleanExtra(EXTRA_ADBLOCK_ENABLED, savedAdBlockEnabled) ?: savedAdBlockEnabled
+
+        if (isSystemAutoStart) {
+            val sourceLabel = if (intent == null) "sticky_restart" else "always_on_vpn"
+            DiagnosticLogManager.i(TAG, "Restoring VPN service from $sourceLabel (OpMode=$opMode, BypassMode=$mode, DNS=$dnsServer, AdBlock=$isAdBlockEnabled)")
+        }
 
         startForegroundNotification(getString(R.string.status_connecting))
         serviceScope.launch {
@@ -177,7 +205,7 @@ class UbourVpnService : VpnService() {
     ) {
         mutex.withLock {
             try {
-                Log.i(TAG, "Starting VPN service (OpMode=$opMode, BypassMode=$bypassMode, DNS=$dnsServer, AdBlock=$isAdBlockEnabled)")
+                DiagnosticLogManager.i(TAG, "Starting VPN service (OpMode=$opMode, BypassMode=$bypassMode, DNS=$dnsServer, AdBlock=$isAdBlockEnabled)")
                 VpnStateManager.updateState(VpnState.CONNECTING)
                 VpnStateManager.setOperationMode(opMode)
                 startForegroundNotification(getString(R.string.status_connecting))
@@ -216,7 +244,7 @@ class UbourVpnService : VpnService() {
                     start()
                 }
                 AdBlockEngine.onRulesReloaded = { dnsFilterServer?.clearCache() }
-                Log.i(TAG, "DnsFilterServer started with upstream: ${if (isWarpMode) "127.0.0.1:5354" else effectiveDns} (ShieldActive=$isShieldActive, blockIpv6=${!initialEnableTunIpv6})")
+                DiagnosticLogManager.i(TAG, "DnsFilterServer started with upstream: ${if (isWarpMode) "127.0.0.1:5354" else effectiveDns} (ShieldActive=$isShieldActive, blockIpv6=${!initialEnableTunIpv6})")
 
                 // 2. Start proxy core based on operation mode
                 var socksPort = 1080
@@ -293,13 +321,13 @@ class UbourVpnService : VpnService() {
                                         WarpTunnelTraceCheck(working = false)
                                     }
                                     if (traceCheck.working && !userStopRequested && !verifyWarpExternalIpv4Egress(SingboxManager.SOCKS_PORT)) {
-                                        Log.w(TAG, "WARP trace succeeded on ${chosen.host}:${chosen.port} but external IPv4 egress failed; refreshing WARP registration")
+                                        DiagnosticLogManager.w(TAG, "WARP trace succeeded on ${chosen.host}:${chosen.port} but external IPv4 egress failed; refreshing WARP registration")
                                         val refreshedConfig = try {
                                             SingboxManager.stop()
                                             WarpManager.reRegisterConfig(applicationContext, chosen.host, chosen.port)
                                                 .copy(endpointHost = chosen.host, endpointPort = chosen.port)
                                         } catch (e: Exception) {
-                                            Log.w(TAG, "WARP re-registration failed (${e.message}); restoring candidate config")
+                                            DiagnosticLogManager.w(TAG, "WARP re-registration failed (${e.message}); restoring candidate config")
                                             candidateConfig
                                         }
                                         if (SingboxManager.startWarp(applicationContext, refreshedConfig, enableAdBlock = isAdBlockEnabled)) {
@@ -347,7 +375,7 @@ class UbourVpnService : VpnService() {
                                         VpnStateManager.setActiveWarpLatencyMs(effectiveLatency)
                                         socksPort = SingboxManager.SOCKS_PORT
                                         useSingbox = true
-                                        Log.i(TAG, "Sing-box WARP verified on ${chosen.host}:${chosen.port} (net=${initialNetType.prefSuffix}, mode=$selectionMode, latency=${effectiveLatency}ms, loc=$effectiveLoc, socks=$socksPort, AdBlock=$isAdBlockEnabled)")
+                                        DiagnosticLogManager.i(TAG, "Sing-box WARP verified on ${chosen.host}:${chosen.port} (net=${initialNetType.prefSuffix}, mode=$selectionMode, latency=${effectiveLatency}ms, loc=$effectiveLoc, socks=$socksPort, AdBlock=$isAdBlockEnabled)")
                                     } else {
                                         SingboxManager.stop()
                                     }
@@ -356,7 +384,7 @@ class UbourVpnService : VpnService() {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Log.e(TAG, "Failed to start Sing-box WARP: ${e.message}", e)
+                            DiagnosticLogManager.e(TAG, "Failed to start Sing-box WARP: ${e.message}", e)
                         }
 
                         if (!useSingbox) {
@@ -381,7 +409,7 @@ class UbourVpnService : VpnService() {
                             if (SingboxManager.isRunning()) {
                                 socksPort = SingboxManager.SOCKS_PORT
                                 useSingbox = true
-                                Log.i(TAG, "Sing-box VPN+AdBlock dispatcher running on port $socksPort (AdBlock=$isAdBlockEnabled)")
+                                DiagnosticLogManager.i(TAG, "Sing-box VPN+AdBlock dispatcher running on port $socksPort (AdBlock=$isAdBlockEnabled)")
                             }
                         }
                         if (!useSingbox) {
@@ -396,7 +424,7 @@ class UbourVpnService : VpnService() {
                             if (SingboxManager.isRunning()) {
                                 socksPort = SingboxManager.SOCKS_PORT
                                 useSingbox = true
-                                Log.i(TAG, "Sing-box AdBlock Only dispatcher running on port $socksPort")
+                                DiagnosticLogManager.i(TAG, "Sing-box AdBlock Only dispatcher running on port $socksPort")
                             }
                         }
                         if (!useSingbox) {
@@ -415,7 +443,7 @@ class UbourVpnService : VpnService() {
                             if (SingboxManager.isRunning()) {
                                 socksPort = SingboxManager.SOCKS_PORT
                                 useSingbox = true
-                                Log.i(TAG, "Sing-box VPN Only dispatcher running on port $socksPort")
+                                DiagnosticLogManager.i(TAG, "Sing-box VPN Only dispatcher running on port $socksPort")
                             }
                         }
                         if (!useSingbox) {
@@ -432,11 +460,11 @@ class UbourVpnService : VpnService() {
                             if (SingboxManager.isRunning()) {
                                 socksPort = SingboxManager.SOCKS_PORT
                                 useSingbox = true
-                                Log.i(TAG, "Sing-box VLESS proxy running on port $socksPort (AdBlock=$isAdBlockEnabled)")
+                                DiagnosticLogManager.i(TAG, "Sing-box VLESS proxy running on port $socksPort (AdBlock=$isAdBlockEnabled)")
                             }
                         }
                         if (!useSingbox) {
-                            Log.w(TAG, "Sing-box VLESS failed. Falling back to ByeDPI on port 1080")
+                            DiagnosticLogManager.w(TAG, "Sing-box VLESS failed. Falling back to ByeDPI on port 1080")
                             socksPort = 1080
                             proxyJob = serviceScope.launch(Dispatchers.IO) {
                                 byeDpiProxy.startProxy(mode = bypassMode, ip = "127.0.0.1", port = 1080)
@@ -471,11 +499,11 @@ class UbourVpnService : VpnService() {
                 currentEffectiveDns = effectiveDns
                 currentSessionOpMode = opMode
                 pendingIpv6Refresh = false
-                Log.i(TAG, "VPN Interface established, fd: ${pfd.fd}, ipv6=$enableTunIpv6 (physicalIpv6=$physicalHasIpv6)")
+                DiagnosticLogManager.i(TAG, "VPN Interface established, fd: ${pfd.fd}, ipv6=$enableTunIpv6 (physicalIpv6=$physicalHasIpv6)")
 
                 // 5. Start TProxyService (hev-socks5-tunnel)
                 TProxyService.TProxyStartService(configFile.absolutePath, pfd.fd)
-                Log.i(TAG, "TProxyService started on port $socksPort")
+                DiagnosticLogManager.i(TAG, "TProxyService started on port $socksPort")
 
                 startTime = System.currentTimeMillis()
                 VpnStateManager.updateState(VpnState.CONNECTED)
@@ -512,7 +540,7 @@ class UbourVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start VPN", e)
+                DiagnosticLogManager.e(TAG, "Failed to start VPN", e)
                 stopVpnLocked()
                 if (opMode == AppOperationMode.WARP_AND_ADBLOCK && !userStopRequested) {
                     val mode = WarpManager.getSelectionMode(applicationContext)
@@ -536,7 +564,7 @@ class UbourVpnService : VpnService() {
     }
 
     private suspend fun stopVpnLocked() {
-            Log.i(TAG, "Stopping VPN service...")
+            DiagnosticLogManager.i(TAG, "Stopping VPN service...")
             VpnStateManager.updateState(VpnState.DISCONNECTING)
             AdBlockEngine.isAdBlockActive = false
             AdBlockEngine.resetStats()
@@ -557,21 +585,21 @@ class UbourVpnService : VpnService() {
                 dnsFilterServer?.stop()
                 dnsFilterServer = null
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping DNS filter server", e)
+                DiagnosticLogManager.e(TAG, "Error stopping DNS filter server", e)
             }
 
             try {
                 SingboxManager.stopProbe()
                 SingboxManager.stop()
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping Sing-box", e)
+                DiagnosticLogManager.e(TAG, "Error stopping Sing-box", e)
             }
 
             try {
                 TProxyService.TProxyStopService()
-                Log.i(TAG, "TProxyService stopped")
+                DiagnosticLogManager.i(TAG, "TProxyService stopped")
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping TProxy", e)
+                DiagnosticLogManager.e(TAG, "Error stopping TProxy", e)
             }
 
             try {
@@ -583,23 +611,45 @@ class UbourVpnService : VpnService() {
             try {
                 vpnInterface?.close()
                 vpnInterface = null
-                Log.i(TAG, "VPN interface closed")
+                DiagnosticLogManager.i(TAG, "VPN interface closed")
             } catch (e: Exception) {
-                Log.e(TAG, "Error closing VPN interface", e)
+                DiagnosticLogManager.e(TAG, "Error closing VPN interface", e)
             }
 
             try {
                 byeDpiProxy.stopProxy()
                 proxyJob?.cancel()
                 proxyJob = null
-                Log.i(TAG, "ByeDpi proxy stopped")
+                DiagnosticLogManager.i(TAG, "ByeDpi proxy stopped")
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping proxy", e)
+                DiagnosticLogManager.e(TAG, "Error stopping proxy", e)
             }
 
             VpnStateManager.updateState(VpnState.DISCONNECTED)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+    }
+
+    private fun forceCleanupDirect() {
+        unregisterScreenStateReceiver()
+        unregisterUnderlyingNetworkCallback()
+        releasePowerLocks()
+        statsJob?.cancel()
+        statsJob = null
+        monitorJob?.cancel()
+        monitorJob = null
+        AdBlockEngine.isAdBlockActive = false
+        AdBlockEngine.resetStats()
+        AdBlockEngine.onRulesReloaded = null
+        try { dnsFilterServer?.stop() } catch (_: Exception) {}
+        dnsFilterServer = null
+        try { SingboxManager.stopProbe() } catch (_: Exception) {}
+        try { SingboxManager.stop() } catch (_: Exception) {}
+        try { TProxyService.TProxyStopService() } catch (_: Exception) {}
+        try { vpnInterface?.close() } catch (_: Exception) {}
+        vpnInterface = null
+        VpnStateManager.updateState(VpnState.DISCONNECTED)
+        try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
     }
 
     private fun buildVpnInterface(
@@ -612,10 +662,17 @@ class UbourVpnService : VpnService() {
             setSession(getString(R.string.app_name))
             setMtu(effectiveMtu)
             addAddress("10.10.10.10", 32)
-            addRoute("0.0.0.0", 0)
+            for (routeNode in computeIpv4RoutesExcludingPrivate()) {
+                try {
+                    addRoute(routeNode.ipString(), routeNode.prefix)
+                } catch (e: Exception) {
+                    DiagnosticLogManager.w(TAG, "Failed to add IPv4 route ${routeNode.ipString()}/${routeNode.prefix}: ${e.message}")
+                }
+            }
             if (enableIpv6) {
                 addAddress("fd00:10:10::10", 128)
-                addRoute("::", 0)
+                addRoute("2000::", 3)
+                addRoute("fd00:10:10::10", 127)
             }
 
             if (opMode != AppOperationMode.CUSTOM_VLESS) {
@@ -645,9 +702,9 @@ class UbourVpnService : VpnService() {
             for (pkg in excludedApps) {
                 try {
                     addDisallowedApplication(pkg)
-                    Log.i(TAG, "Excluded app from VPN tunnel: $pkg")
+                    DiagnosticLogManager.i(TAG, "Excluded app from VPN tunnel: $pkg")
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to exclude app: $pkg", e)
+                    DiagnosticLogManager.w(TAG, "Failed to exclude app: $pkg", e)
                 }
             }
         }
@@ -702,7 +759,7 @@ class UbourVpnService : VpnService() {
                 opMode != AppOperationMode.VPN_ONLY
             ) return
             try {
-                Log.i(TAG, "Rebuilding VPN tunnel for IPv6 change: $currentTunIpv6Enabled -> $enableIpv6 (OpMode=$opMode)")
+                DiagnosticLogManager.i(TAG, "Rebuilding VPN tunnel for IPv6 change: $currentTunIpv6Enabled -> $enableIpv6 (OpMode=$opMode)")
                 val tun2socksConfig = buildTun2SocksConfig(currentEffectiveMtu, currentSocksPort)
                 val configFile = File(cacheDir, "tun2socks.tmp").apply {
                     writeText(tun2socksConfig)
@@ -710,7 +767,7 @@ class UbourVpnService : VpnService() {
                 try {
                     TProxyService.TProxyStopService()
                 } catch (e: Exception) {
-                    Log.w(TAG, "Error stopping TProxy during IPv6 rebuild: ${e.message}")
+                    DiagnosticLogManager.w(TAG, "Error stopping TProxy during IPv6 rebuild: ${e.message}")
                 }
                 val oldInterface = vpnInterface
                 val newPfd = buildVpnInterface(opMode, currentEffectiveMtu, currentEffectiveDns, enableIpv6)
@@ -723,9 +780,9 @@ class UbourVpnService : VpnService() {
                 }
                 TProxyService.TProxyStartService(configFile.absolutePath, newPfd.fd)
                 dnsFilterServer?.clearCache()
-                Log.i(TAG, "VPN tunnel rebuilt cleanly, fd: ${newPfd.fd}, ipv6=$enableIpv6")
+                DiagnosticLogManager.i(TAG, "VPN tunnel rebuilt cleanly, fd: ${newPfd.fd}, ipv6=$enableIpv6")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to rebuild VPN tunnel for IPv6 change: ${e.message}", e)
+                DiagnosticLogManager.e(TAG, "Failed to rebuild VPN tunnel for IPv6 change: ${e.message}", e)
             }
         }
     }
@@ -756,12 +813,12 @@ class UbourVpnService : VpnService() {
             try {
                 TProxyService.TProxyStopService()
             } catch (e: Exception) {
-                Log.w(TAG, "Error stopping TProxy during tunnel refresh: ${e.message}")
+                DiagnosticLogManager.w(TAG, "Error stopping TProxy during tunnel refresh: ${e.message}")
             }
             TProxyService.TProxyStartService(configFile.absolutePath, pfd.fd)
-            Log.i(TAG, "Refreshed TProxyService on active VPN interface fd=${pfd.fd} port=$currentSocksPort")
+            DiagnosticLogManager.i(TAG, "Refreshed TProxyService on active VPN interface fd=${pfd.fd} port=$currentSocksPort")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to refresh TProxyService: ${e.message}", e)
+            DiagnosticLogManager.e(TAG, "Failed to refresh TProxyService: ${e.message}", e)
         }
     }
 
@@ -877,7 +934,7 @@ class UbourVpnService : VpnService() {
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not acquire WakeLock: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Could not acquire WakeLock: ${e.message}")
         }
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -894,7 +951,7 @@ class UbourVpnService : VpnService() {
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Could not acquire WifiLock: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Could not acquire WifiLock: ${e.message}")
         }
     }
 
@@ -958,7 +1015,7 @@ class UbourVpnService : VpnService() {
             }
             screenStateReceiver = receiver
         } catch (e: Exception) {
-            Log.w(TAG, "Could not register screen state receiver: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Could not register screen state receiver: ${e.message}")
         }
     }
 
@@ -997,7 +1054,7 @@ class UbourVpnService : VpnService() {
             if (!sawPhysicalNetworkLoss) {
                 sawPhysicalNetworkLoss = true
                 lastNetworkEventTimeMs = System.currentTimeMillis()
-                Log.w(TAG, "Physical network lost ($trigger); no active physical networks remain")
+                DiagnosticLogManager.w(TAG, "Physical network lost ($trigger); no active physical networks remain")
                 if (VpnStateManager.state.value == VpnState.CONNECTED &&
                     VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK &&
                     !userStopRequested
@@ -1015,7 +1072,7 @@ class UbourVpnService : VpnService() {
             sawPhysicalNetworkLoss = false
             pendingNetworkTransition = next
             lastNetworkEventTimeMs = System.currentTimeMillis()
-            Log.i(
+            DiagnosticLogManager.i(
                 TAG,
                 "Physical network changed ($trigger): ${prev?.type?.prefSuffix}(${prev?.handle}) -> ${next.type.prefSuffix}(${next.handle}); scheduling WARP transition check"
             )
@@ -1088,12 +1145,12 @@ class UbourVpnService : VpnService() {
         try {
             cm.registerNetworkCallback(request, cb)
             networkCallback = cb
-            Log.i(
+            DiagnosticLogManager.i(
                 TAG,
                 "Registered physical network callback (initial=${activePhysicalNetwork?.type?.prefSuffix}:${activePhysicalNetwork?.handle})"
             )
         } catch (e: Exception) {
-            Log.w(TAG, "Could not register network callback: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Could not register network callback: ${e.message}")
         }
     }
 
@@ -1132,7 +1189,7 @@ class UbourVpnService : VpnService() {
         } else {
             rememberedForTarget ?: currentPair ?: WarpManager.getLastWorkingEndpoint(applicationContext)
         }
-        Log.i(
+        DiagnosticLogManager.i(
             TAG,
             "Handling physical network transition to ${targetNet.type.prefSuffix}(${targetNet.handle}): current=${currentPair?.first}:${currentPair?.second}, remembered=${rememberedForTarget?.first}:${rememberedForTarget?.second}, fastTarget=${fastTarget?.first}:${fastTarget?.second}, mode=$selectionMode"
         )
@@ -1193,15 +1250,22 @@ class UbourVpnService : VpnService() {
                             } else {
                                 getString(R.string.status_connected_warp)
                             }
+                            pendingNetworkTransition = null
+                            sawPhysicalNetworkLoss = false
+                            screenWakeRequested = false
+                            val rebindNow = System.currentTimeMillis()
+                            lastRxAdvanceMs = rebindNow
+                            txStalledSinceMs = 0L
+                            lastSteadyProbeMs = rebindNow
                             startForegroundNotification(notifText)
-                            Log.i(TAG, "Fast-rebound WARP endpoint ${fastTarget.first}:${fastTarget.second} onto ${targetNet.type.prefSuffix} (${traceRes.latencyMs}ms, loc=$effectiveLoc)")
+                            DiagnosticLogManager.i(TAG, "Fast-rebound WARP endpoint ${fastTarget.first}:${fastTarget.second} onto ${targetNet.type.prefSuffix} (${traceRes.latencyMs}ms, loc=$effectiveLoc)")
                             return@withLock true
                         }
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "Fast rebind on ${targetNet.type.prefSuffix} did not succeed: ${e.message}")
+                    DiagnosticLogManager.w(TAG, "Fast rebind on ${targetNet.type.prefSuffix} did not succeed: ${e.message}")
                 }
                 false
             }
@@ -1213,6 +1277,40 @@ class UbourVpnService : VpnService() {
             targetNetworkType = targetNet.type,
             deprioritizeFailedEndpoint = true
         )
+    }
+
+    private suspend fun waitForPhysicalNetworkReturnBounded(
+        maxWaitMs: Long,
+        contextLabel: String
+    ): Boolean {
+        if (hasActivePhysicalNetwork()) {
+            waitForUsablePhysicalNetwork(maxWaitMs = 3500L)
+            return true
+        }
+        // Keep TUN alive to prevent leaks, but stop Sing-box UDP loop while offline to stop network-unreachable floods
+        try {
+            SingboxManager.stop()
+        } catch (_: Exception) {
+        }
+        val waitStartMs = System.currentTimeMillis()
+        var lastLogSec = -1L
+        while (!userStopRequested && VpnStateManager.state.value == VpnState.CONNECTED) {
+            if (hasActivePhysicalNetwork()) {
+                waitForUsablePhysicalNetwork(maxWaitMs = 3500L)
+                return hasActivePhysicalNetwork()
+            }
+            val elapsedMs = System.currentTimeMillis() - waitStartMs
+            if (elapsedMs >= maxWaitMs) {
+                return false
+            }
+            val elapsedSec = elapsedMs / 1000L
+            if (elapsedSec >= 15L && elapsedSec / 15L > lastLogSec) {
+                lastLogSec = elapsedSec / 15L
+                DiagnosticLogManager.i(TAG, "Waiting for physical network to return during $contextLabel (${elapsedSec}s/${maxWaitMs / 1000L}s)...")
+            }
+            delay(500)
+        }
+        return false
     }
 
     private suspend fun attemptMidSessionWarpRecovery(
@@ -1232,72 +1330,77 @@ class UbourVpnService : VpnService() {
                 VpnStateManager.setRecoveringWarp(true)
                 startForegroundNotification(getString(R.string.status_recovering_warp))
 
-                var waitTicks = 0
-                while (!userStopRequested && VpnStateManager.state.value == VpnState.CONNECTED && !hasActivePhysicalNetwork()) {
-                    delay(1000)
-                    waitTicks++
-                    if (waitTicks % 15 == 0) {
-                        Log.i(TAG, "Waiting for physical network to return for manual WARP endpoint ($lostHost:$lostPort)...")
-                    }
-                }
-                waitForUsablePhysicalNetwork(maxWaitMs = 3500L)
+                val networkAvailable = waitForPhysicalNetworkReturnBounded(
+                    maxWaitMs = OFFLINE_NETWORK_WAIT_TIMEOUT_MS,
+                    contextLabel = "manual WARP endpoint ($lostHost:$lostPort)"
+                )
 
-                for (round in 1..3) {
-                    if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) break
-                    if (!hasActivePhysicalNetwork()) {
-                        waitForUsablePhysicalNetwork(maxWaitMs = 4000L)
-                    }
-                    val rebound = mutex.withLock {
-                        if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) {
-                            return@withLock false
+                if (networkAvailable) {
+                    for (round in 1..3) {
+                        if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) break
+                        if (!hasActivePhysicalNetwork()) {
+                            waitForUsablePhysicalNetwork(maxWaitMs = 4000L)
+                            if (!hasActivePhysicalNetwork()) break
                         }
-                        try {
-                            val baseConfig = WarpManager.getOrRegisterConfig(applicationContext)
-                            val manualCfg = baseConfig.copy(endpointHost = lostHost, endpointPort = lostPort)
-                            if (SingboxManager.startWarp(applicationContext, manualCfg, enableAdBlock = currentWarpAdBlock)) {
-                                refreshTProxyForActiveTunnel()
-                                delay(150)
-                                val traceRes = if (SingboxManager.isRunning()) {
-                                    verifyWarpTunnelConnectivityWithTrace(
-                                        socksPort = SingboxManager.SOCKS_PORT,
-                                        timeoutMs = 3200L,
-                                        attempts = 2
-                                    )
-                                } else {
-                                    WarpTunnelTraceCheck(working = false)
-                                }
-                                if (traceRes.working) {
-                                    val loc = traceRes.locationArabic
-                                        ?: VpnStateManager.activeWarpLocation.value
-                                        ?: WarpManager.getEndpointLocationArabic(applicationContext, lostHost, lostPort)
-                                    dnsFilterServer?.clearCache()
-                                    VpnStateManager.setActiveWarpEndpoint("$lostHost:$lostPort")
-                                    VpnStateManager.setActiveWarpLocation(loc)
-                                    VpnStateManager.setActiveWarpLatencyMs(traceRes.latencyMs)
-                                    VpnStateManager.setRecoveringWarp(false)
-                                    val notifText = if (!loc.isNullOrBlank()) {
-                                        getString(R.string.status_connected_warp_location, loc)
-                                    } else {
-                                        getString(R.string.status_connected_warp)
-                                    }
-                                    startForegroundNotification(notifText)
-                                    Log.i(TAG, "Manual WARP endpoint ($lostHost:$lostPort) rebound on round $round ($reason)")
-                                    return@withLock true
-                                }
+                        val rebound = mutex.withLock {
+                            if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) {
+                                return@withLock false
                             }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
+                            try {
+                                val baseConfig = WarpManager.getOrRegisterConfig(applicationContext)
+                                val manualCfg = baseConfig.copy(endpointHost = lostHost, endpointPort = lostPort)
+                                if (SingboxManager.startWarp(applicationContext, manualCfg, enableAdBlock = currentWarpAdBlock)) {
+                                    refreshTProxyForActiveTunnel()
+                                    delay(150)
+                                    val traceRes = if (SingboxManager.isRunning()) {
+                                        verifyWarpTunnelConnectivityWithTrace(
+                                            socksPort = SingboxManager.SOCKS_PORT,
+                                            timeoutMs = 3200L,
+                                            attempts = 2
+                                        )
+                                    } else {
+                                        WarpTunnelTraceCheck(working = false)
+                                    }
+                                    if (traceRes.working) {
+                                        val loc = traceRes.locationArabic
+                                            ?: VpnStateManager.activeWarpLocation.value
+                                            ?: WarpManager.getEndpointLocationArabic(applicationContext, lostHost, lostPort)
+                                        dnsFilterServer?.clearCache()
+                                        VpnStateManager.setActiveWarpEndpoint("$lostHost:$lostPort")
+                                        VpnStateManager.setActiveWarpLocation(loc)
+                                        VpnStateManager.setActiveWarpLatencyMs(traceRes.latencyMs)
+                                        VpnStateManager.setRecoveringWarp(false)
+                                        pendingNetworkTransition = null
+                                        sawPhysicalNetworkLoss = false
+                                        screenWakeRequested = false
+                                        val recoveredNow = System.currentTimeMillis()
+                                        lastRxAdvanceMs = recoveredNow
+                                        txStalledSinceMs = 0L
+                                        lastSteadyProbeMs = recoveredNow
+                                        val notifText = if (!loc.isNullOrBlank()) {
+                                            getString(R.string.status_connected_warp_location, loc)
+                                        } else {
+                                            getString(R.string.status_connected_warp)
+                                        }
+                                        startForegroundNotification(notifText)
+                                        DiagnosticLogManager.i(TAG, "Manual WARP endpoint ($lostHost:$lostPort) rebound on round $round ($reason)")
+                                        return@withLock true
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                            false
                         }
-                        false
-                    }
-                    if (rebound) return true
-                    if (round < 3 && !userStopRequested) {
-                        delay(1500)
+                        if (rebound) return true
+                        if (round < 3 && !userStopRequested) {
+                            delay(1500)
+                        }
                     }
                 }
             }
-            Log.w(TAG, "Manual WARP endpoint ($lostHost:$lostPort) lost ($reason); stopping per manual selection policy")
+            DiagnosticLogManager.w(TAG, "Manual WARP endpoint ($lostHost:$lostPort) lost ($reason); stopping per manual selection policy")
             VpnStateManager.setRecoveringWarp(false)
             stopVpn()
             if (!userStopRequested) {
@@ -1316,36 +1419,40 @@ class UbourVpnService : VpnService() {
             val failedPair = currentWarpHost?.let { h ->
                 if (currentWarpPort > 0) (h to currentWarpPort) else null
             }
-            Log.w(TAG, "Starting mid-session WARP auto-recovery (reason=$reason, failed=${failedPair?.first}:${failedPair?.second})")
+            DiagnosticLogManager.w(TAG, "Starting mid-session WARP auto-recovery (reason=$reason, failed=${failedPair?.first}:${failedPair?.second})")
             VpnStateManager.setRecoveringWarp(true)
             startForegroundNotification(getString(R.string.status_recovering_warp))
 
-            var waitTicks = 0
-            while (!userStopRequested && VpnStateManager.state.value == VpnState.CONNECTED && !hasActivePhysicalNetwork()) {
-                delay(1000)
-                waitTicks++
-                if (waitTicks % 15 == 0) {
-                    Log.i(TAG, "Waiting for physical network to return during WARP auto-recovery ($reason)...")
-                }
-            }
+            val networkReturned = waitForPhysicalNetworkReturnBounded(
+                maxWaitMs = OFFLINE_NETWORK_WAIT_TIMEOUT_MS,
+                contextLabel = "WARP auto-recovery ($reason)"
+            )
 
             if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) {
                 VpnStateManager.setRecoveringWarp(false)
                 return@withLock false
             }
 
-            waitForUsablePhysicalNetwork(maxWaitMs = 3500L)
+            if (!networkReturned) {
+                DiagnosticLogManager.e(TAG, "No physical network returned within ${OFFLINE_NETWORK_WAIT_TIMEOUT_MS / 1000L}s ($reason); stopping VPN cleanly and alerting user")
+                VpnStateManager.setRecoveringWarp(false)
+                stopVpnLocked()
+                if (!userStopRequested) {
+                    val errMsg = getString(R.string.warp_connection_lost)
+                    VpnStateManager.reportError(errMsg)
+                    sendWarpDisconnectAlertNotification(errMsg)
+                }
+                return@withLock false
+            }
 
             for (round in 1..3) {
                 if (userStopRequested || VpnStateManager.state.value != VpnState.CONNECTED) break
                 if (!hasActivePhysicalNetwork()) {
-                    var innerTicks = 0
-                    while (!userStopRequested && VpnStateManager.state.value == VpnState.CONNECTED && !hasActivePhysicalNetwork()) {
-                        delay(1000)
-                        innerTicks++
-                        if (innerTicks >= 30) break
-                    }
-                    waitForUsablePhysicalNetwork(maxWaitMs = 3500L)
+                    val roundNetOk = waitForPhysicalNetworkReturnBounded(
+                        maxWaitMs = 15_000L,
+                        contextLabel = "WARP auto-recovery round $round"
+                    )
+                    if (!roundNetOk) break
                 }
 
                 val effectiveNetType = detectCurrentPhysicalNetwork()?.type ?: targetNetworkType ?: WarpNetworkType.OTHER
@@ -1419,13 +1526,20 @@ class UbourVpnService : VpnService() {
                                 VpnStateManager.setActiveWarpLocation(effectiveLoc)
                                 VpnStateManager.setActiveWarpLatencyMs(effectiveLat)
                                 VpnStateManager.setRecoveringWarp(false)
+                                pendingNetworkTransition = null
+                                sawPhysicalNetworkLoss = false
+                                screenWakeRequested = false
+                                val recoveredNow = System.currentTimeMillis()
+                                lastRxAdvanceMs = recoveredNow
+                                txStalledSinceMs = 0L
+                                lastSteadyProbeMs = recoveredNow
                                 val notifText = if (!effectiveLoc.isNullOrBlank()) {
                                     getString(R.string.status_connected_warp_location, effectiveLoc)
                                 } else {
                                     getString(R.string.status_connected_warp)
                                 }
                                 startForegroundNotification(notifText)
-                                Log.i(TAG, "WARP tunnel recovered seamlessly on ${replacement.host}:${replacement.port} (round=$round, net=${effectiveNetType.prefSuffix}, ${effectiveLat}ms, loc=$effectiveLoc)")
+                                DiagnosticLogManager.i(TAG, "WARP tunnel recovered seamlessly on ${replacement.host}:${replacement.port} (round=$round, net=${effectiveNetType.prefSuffix}, ${effectiveLat}ms, loc=$effectiveLoc)")
                                 return@withLock true
                             }
                         }
@@ -1433,16 +1547,16 @@ class UbourVpnService : VpnService() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error during WARP auto-recovery round $round: ${e.message}", e)
+                    DiagnosticLogManager.e(TAG, "Error during WARP auto-recovery round $round: ${e.message}", e)
                 }
 
                 if (round < 3 && !userStopRequested) {
-                    Log.w(TAG, "WARP recovery round $round did not succeed; waiting before retry round ${round + 1}")
+                    DiagnosticLogManager.w(TAG, "WARP recovery round $round did not succeed; waiting before retry round ${round + 1}")
                     delay(2000)
                 }
             }
 
-            Log.e(TAG, "Mid-session WARP recovery failed on all candidates across 3 rounds; stopping VPN without fallback")
+            DiagnosticLogManager.e(TAG, "Mid-session WARP recovery failed on all candidates across 3 rounds; stopping VPN without fallback")
             VpnStateManager.setRecoveringWarp(false)
             stopVpnLocked()
             if (!userStopRequested) {
@@ -1477,7 +1591,7 @@ class UbourVpnService : VpnService() {
             val prevPair = if (!prevHost.isNullOrBlank() && prevPort > 0) (prevHost to prevPort) else null
             val effectiveNetType = detectCurrentPhysicalNetwork()?.type ?: WarpNetworkType.OTHER
 
-            Log.i(TAG, "User requested switch to fastest WARP endpoint (current=${prevPair?.first}:${prevPair?.second}, net=${effectiveNetType.prefSuffix})")
+            DiagnosticLogManager.i(TAG, "User requested switch to fastest WARP endpoint (current=${prevPair?.first}:${prevPair?.second}, net=${effectiveNetType.prefSuffix})")
             WarpManager.setAutoSelectionMode(applicationContext)
             WarpManager.cancelBackgroundScanForConnect()
             WarpManager.ensureEndpointsLoaded(applicationContext)
@@ -1530,13 +1644,13 @@ class UbourVpnService : VpnService() {
                             WarpTunnelTraceCheck(working = false)
                         }
                         if (traceCheck.working && !userStopRequested && !verifyWarpExternalIpv4Egress(SingboxManager.SOCKS_PORT)) {
-                            Log.w(TAG, "Fastest WARP switch trace succeeded on ${chosen.host}:${chosen.port} but external IPv4 egress failed; refreshing WARP registration")
+                            DiagnosticLogManager.w(TAG, "Fastest WARP switch trace succeeded on ${chosen.host}:${chosen.port} but external IPv4 egress failed; refreshing WARP registration")
                             val refreshedConfig = try {
                                 SingboxManager.stop()
                                 WarpManager.reRegisterConfig(applicationContext, chosen.host, chosen.port)
                                     .copy(endpointHost = chosen.host, endpointPort = chosen.port)
                             } catch (e: Exception) {
-                                Log.w(TAG, "WARP re-registration during fastest switch failed (${e.message}); keeping target config")
+                                DiagnosticLogManager.w(TAG, "WARP re-registration during fastest switch failed (${e.message}); keeping target config")
                                 targetConfig
                             }
                             if (SingboxManager.startWarp(applicationContext, refreshedConfig, enableAdBlock = currentWarpAdBlock)) {
@@ -1596,7 +1710,7 @@ class UbourVpnService : VpnService() {
                                 getString(R.string.status_connected_warp)
                             }
                             startForegroundNotification(notifText)
-                            Log.i(TAG, "Fastest WARP endpoint applied: $epKey (same=$isSameEndpoint, latency=${effectiveLat}ms, loc=$effectiveLoc)")
+                            DiagnosticLogManager.i(TAG, "Fastest WARP endpoint applied: $epKey (same=$isSameEndpoint, latency=${effectiveLat}ms, loc=$effectiveLoc)")
                             return@withLock true
                         }
                     }
@@ -1656,7 +1770,7 @@ class UbourVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Error switching to fastest WARP endpoint: ${e.message}", e)
+                DiagnosticLogManager.e(TAG, "Error switching to fastest WARP endpoint: ${e.message}", e)
             } finally {
                 VpnStateManager.setWarpProbeProgress(null)
                 VpnStateManager.setOptimizingWarp(false)
@@ -1703,11 +1817,11 @@ class UbourVpnService : VpnService() {
         try {
             probeClient.newCall(request).execute().use { response ->
                 val ok = response.code in 200..499
-                Log.i(TAG, "WARP external IPv4 egress probe (8.8.8.8) code=${response.code} ok=$ok")
+                DiagnosticLogManager.i(TAG, "WARP external IPv4 egress probe (8.8.8.8) code=${response.code} ok=$ok")
                 ok
             }
         } catch (e: Exception) {
-            Log.w(TAG, "WARP external IPv4 egress probe (8.8.8.8) failed: ${e.message}")
+            DiagnosticLogManager.w(TAG, "WARP external IPv4 egress probe (8.8.8.8) failed: ${e.message}")
             false
         }
     }
@@ -1757,7 +1871,7 @@ class UbourVpnService : VpnService() {
                     val body = response.body?.string().orEmpty()
                     val ok = response.isSuccessful && (body.contains("warp=on") || body.contains("warp=plus"))
                     val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    Log.i(TAG, "WARP connectivity probe attempt=$attempt code=${response.code} ok=$ok latency=${elapsedMs}ms")
+                    DiagnosticLogManager.i(TAG, "WARP connectivity probe attempt=$attempt code=${response.code} ok=$ok latency=${elapsedMs}ms")
                     if (ok) {
                         var locInfo = WarpManager.resolveLocationFromTrace(body)
                         var bestLatencyMs = elapsedMs
@@ -1788,7 +1902,7 @@ class UbourVpnService : VpnService() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "WARP connectivity probe attempt=$attempt failed: ${e.message}")
+                DiagnosticLogManager.w(TAG, "WARP connectivity probe attempt=$attempt failed: ${e.message}")
             }
             if (attempt < attempts) {
                 delay(250)
@@ -1801,6 +1915,13 @@ class UbourVpnService : VpnService() {
         statsJob?.cancel()
         monitorJob?.cancel()
 
+        val nowInit = System.currentTimeMillis()
+        lastObservedRxBytes = 0L
+        lastObservedTxBytes = 0L
+        lastRxAdvanceMs = nowInit
+        txStalledSinceMs = 0L
+        lastSteadyProbeMs = nowInit
+
         // 1. Dedicated lightweight 1-second UI counter ticker (never blocks on network I/O)
         statsJob = serviceScope.launch {
             while (isActive && VpnStateManager.state.value == VpnState.CONNECTED) {
@@ -1808,6 +1929,18 @@ class UbourVpnService : VpnService() {
                     val stats = TProxyService.TProxyGetStats()
                     val rx = if (stats.size >= 4) stats[3] else 0L
                     val tx = if (stats.size >= 4) stats[1] else 0L
+                    val nowStats = System.currentTimeMillis()
+                    if (rx > lastObservedRxBytes) {
+                        lastObservedRxBytes = rx
+                        lastObservedTxBytes = tx
+                        lastRxAdvanceMs = nowStats
+                        txStalledSinceMs = 0L
+                    } else if (tx > lastObservedTxBytes) {
+                        lastObservedTxBytes = tx
+                        if (txStalledSinceMs == 0L) {
+                            txStalledSinceMs = nowStats
+                        }
+                    }
                     val shieldActive = AdBlockEngine.isAdBlockActive
                     VpnStateManager.updateStats(
                         rx = rx,
@@ -1824,9 +1957,7 @@ class UbourVpnService : VpnService() {
             }
         }
 
-        // 2. Event-driven network transition and process health monitor
-        // Relies on WireGuard's native persistent_keepalive_interval=20s during steady-state
-        // instead of intrusive periodic HTTP polling or mid-session background port scans.
+        // 2. Event-driven + steady-state stall & process health monitor for WARP
         monitorJob = serviceScope.launch {
             while (isActive && VpnStateManager.state.value == VpnState.CONNECTED) {
                 if (VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK) {
@@ -1834,7 +1965,7 @@ class UbourVpnService : VpnService() {
                         screenWakeRequested = false
                     } else if (!SingboxManager.isRunning()) {
                         if (!userStopRequested) {
-                            Log.e(TAG, "Sing-box WARP process terminated unexpectedly")
+                            DiagnosticLogManager.e(TAG, "Sing-box WARP process terminated unexpectedly")
                             pendingNetworkTransition = null
                             screenWakeRequested = false
                             val recovered = withContext(NonCancellable) {
@@ -1871,22 +2002,64 @@ class UbourVpnService : VpnService() {
                             }
                         } else if (screenWakeRequested) {
                             screenWakeRequested = false
+                            lastSteadyProbeMs = System.currentTimeMillis()
                             val wakeTrace = verifyWarpTunnelConnectivityWithTrace(
                                 socksPort = SingboxManager.SOCKS_PORT,
                                 timeoutMs = 2500L,
                                 attempts = 2
                             )
                             if (wakeTrace.working) {
+                                lastRxAdvanceMs = System.currentTimeMillis()
+                                txStalledSinceMs = 0L
                                 VpnStateManager.setActiveWarpLatencyMs(wakeTrace.latencyMs)
                                 if (!wakeTrace.locationArabic.isNullOrBlank()) {
                                     VpnStateManager.setActiveWarpLocation(wakeTrace.locationArabic)
                                 }
                             } else {
-                                Log.w(TAG, "WARP tunnel unresponsive on screen wake; triggering immediate recovery")
+                                DiagnosticLogManager.w(TAG, "WARP tunnel unresponsive on screen wake; triggering immediate recovery")
                                 val recovered = withContext(NonCancellable) {
                                     attemptMidSessionWarpRecovery("screen_wake_recovery")
                                 }
                                 if (!recovered) break
+                            }
+                        } else if (!sawPhysicalNetworkLoss && hasActivePhysicalNetwork()) {
+                            val now = System.currentTimeMillis()
+                            val stalledSince = txStalledSinceMs
+                            val txStalledWithoutRx = (stalledSince > 0L) &&
+                                (now - stalledSince >= TX_STALL_PROBE_TRIGGER_MS) &&
+                                (now - lastSteadyProbeMs >= STEADY_PROBE_COOLDOWN_MS)
+                            val idleThresholdMs = if (isScreenInteractive) {
+                                IDLE_SCREEN_ON_PROBE_INTERVAL_SEC * 1000L
+                            } else {
+                                IDLE_SCREEN_OFF_PROBE_INTERVAL_SEC * 1000L
+                            }
+                            val periodicIdleCheck = (now - lastRxAdvanceMs >= STEADY_PROBE_COOLDOWN_MS) &&
+                                (now - lastSteadyProbeMs >= idleThresholdMs)
+
+                            if (txStalledWithoutRx || periodicIdleCheck) {
+                                lastSteadyProbeMs = now
+                                val steadyTrace = verifyWarpTunnelConnectivityWithTrace(
+                                    socksPort = SingboxManager.SOCKS_PORT,
+                                    timeoutMs = 2800L,
+                                    attempts = 2
+                                )
+                                if (steadyTrace.working) {
+                                    lastRxAdvanceMs = System.currentTimeMillis()
+                                    txStalledSinceMs = 0L
+                                    VpnStateManager.setActiveWarpLatencyMs(steadyTrace.latencyMs)
+                                    if (!steadyTrace.locationArabic.isNullOrBlank()) {
+                                        VpnStateManager.setActiveWarpLocation(steadyTrace.locationArabic)
+                                    }
+                                } else if (!userStopRequested && !sawPhysicalNetworkLoss && pendingNetworkTransition == null) {
+                                    DiagnosticLogManager.w(
+                                        TAG,
+                                        "WARP tunnel unresponsive in steady state (txStalled=$txStalledWithoutRx); triggering automatic recovery"
+                                    )
+                                    val recovered = withContext(NonCancellable) {
+                                        attemptMidSessionWarpRecovery("steady_state_stall")
+                                    }
+                                    if (!recovered) break
+                                }
                             }
                         }
                     }
@@ -2004,9 +2177,9 @@ class UbourVpnService : VpnService() {
 
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             manager?.notify(UbourApplication.ALERT_NOTIFICATION_ID, notification)
-            Log.i(TAG, "Posted WARP disconnect alert notification")
+            DiagnosticLogManager.i(TAG, "Posted WARP disconnect alert notification")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to post WARP disconnect notification: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Failed to post WARP disconnect notification: ${e.message}")
         }
     }
 
@@ -2019,9 +2192,29 @@ class UbourVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         userStopRequested = true
-        serviceScope.launch { stopVpn() }
+        SingboxManager.stopProbe()
+        statsJob?.cancel()
+        monitorJob?.cancel()
+        val needsCleanup = VpnStateManager.state.value != VpnState.DISCONNECTED ||
+            vpnInterface != null ||
+            SingboxManager.isRunning() ||
+            dnsFilterServer != null
+        if (needsCleanup) {
+            DiagnosticLogManager.i(TAG, "Service onDestroy executing bounded synchronous cleanup")
+            val stoppedCleanly = runBlocking {
+                withTimeoutOrNull(2500L) {
+                    stopVpn()
+                    true
+                } ?: false
+            }
+            if (!stoppedCleanly) {
+                DiagnosticLogManager.w(TAG, "onDestroy mutex timeout; forcing direct tunnel cleanup")
+                forceCleanupDirect()
+            }
+        }
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onRevoke() {
@@ -2029,6 +2222,7 @@ class UbourVpnService : VpnService() {
         val wasWarpConnected = (VpnStateManager.state.value == VpnState.CONNECTED ||
             VpnStateManager.state.value == VpnState.CONNECTING) &&
             VpnStateManager.currentMode.value == AppOperationMode.WARP_AND_ADBLOCK
+        DiagnosticLogManager.w(TAG, "VPN permission revoked by system/user (wasWarpConnected=$wasWarpConnected)")
         userStopRequested = true
         if (wasWarpConnected) {
             val errMsg = getString(R.string.warp_connection_lost)
@@ -2038,7 +2232,7 @@ class UbourVpnService : VpnService() {
         serviceScope.launch { stopVpn() }
     }
 
-    private data class CidrNode(val start: Long, val prefix: Int) {
+    internal data class CidrNode(val start: Long, val prefix: Int) {
         val len: Long = (1L shl (32 - prefix))
 
         fun overlaps(exStart: Long, exLen: Long): Boolean {
@@ -2047,6 +2241,10 @@ class UbourVpnService : VpnService() {
 
         fun inside(exStart: Long, exLen: Long): Boolean {
             return start >= exStart && (start + len) <= (exStart + exLen)
+        }
+
+        fun containsIp(ipLong: Long): Boolean {
+            return ipLong >= start && ipLong < (start + len)
         }
 
         fun ipString(): String {
@@ -2058,76 +2256,58 @@ class UbourVpnService : VpnService() {
         }
     }
 
-    private fun addRoutesExcludingSubnets(builder: Builder, effectiveDns: String) {
-        val exclusions = mutableListOf(
-            ipToLong("1.1.1.1") to 1L,
-            ipToLong("1.0.0.1") to 1L,
-            ipToLong("8.8.8.8") to 1L,
-            ipToLong("8.8.4.4") to 1L,
-            ipToLong("94.140.14.14") to 1L,
-            ipToLong("94.140.15.15") to 1L,
-            ipToLong("9.9.9.9") to 1L,
-            ipToLong("149.112.112.112") to 1L,
-            ipToLong("162.159.0.0") to 65536L, // 162.159.0.0/16
-            ipToLong("188.114.0.0") to 65536L  // 188.114.0.0/16
-        )
-
-        try {
-            if (effectiveDns.isNotBlank() && effectiveDns.contains(".")) {
-                val dnsLong = ipToLong(effectiveDns)
-                if (exclusions.none { it.first == dnsLong && it.second == 1L }) {
-                    exclusions.add(dnsLong to 1L)
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not parse effective DNS for routing exclusion: $effectiveDns")
-        }
-
-        var tree = listOf(CidrNode(0L, 0))
-        for ((exStart, exLen) in exclusions) {
-            tree = excludeCidr(tree, exStart, exLen)
-        }
-
-        for (node in tree) {
-            try {
-                builder.addRoute(node.ipString(), node.prefix)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to add route ${node.ipString()}/${node.prefix}: ${e.message}")
-            }
-        }
-    }
-
-    private fun excludeCidr(roots: List<CidrNode>, exStart: Long, exLen: Long): List<CidrNode> {
-        val result = mutableListOf<CidrNode>()
-        for (node in roots) {
-            if (node.inside(exStart, exLen)) {
-                continue
-            }
-            if (node.overlaps(exStart, exLen) && node.prefix < 32) {
-                val halfLen = node.len / 2
-                val left = CidrNode(node.start, node.prefix + 1)
-                val right = CidrNode(node.start + halfLen, node.prefix + 1)
-                result.addAll(excludeCidr(listOf(left, right), exStart, exLen))
-            } else {
-                result.add(node)
-            }
-        }
-        return result
-    }
-
-    private fun ipToLong(ip: String): Long {
-        val parts = ip.split(".")
-        return ((parts[0].toLong() and 0xFF) shl 24) or
-               ((parts[1].toLong() and 0xFF) shl 16) or
-               ((parts[2].toLong() and 0xFF) shl 8) or
-               (parts[3].toLong() and 0xFF)
-    }
-
     companion object {
         private const val TAG = "UbourVPN_Service"
         private const val NETWORK_TRANSITION_DEBOUNCE_MS = 500L
         private const val IDLE_SCREEN_ON_PROBE_INTERVAL_SEC = 20
         private const val IDLE_SCREEN_OFF_PROBE_INTERVAL_SEC = 45
+        private const val TX_STALL_PROBE_TRIGGER_MS = 8000L
+        private const val STEADY_PROBE_COOLDOWN_MS = 10_000L
+        private const val OFFLINE_NETWORK_WAIT_TIMEOUT_MS = 45_000L
+
+        internal fun ipToLong(ip: String): Long {
+            val parts = ip.split(".")
+            return ((parts[0].toLong() and 0xFF) shl 24) or
+                   ((parts[1].toLong() and 0xFF) shl 16) or
+                   ((parts[2].toLong() and 0xFF) shl 8) or
+                   (parts[3].toLong() and 0xFF)
+        }
+
+        internal fun excludeCidr(roots: List<CidrNode>, exStart: Long, exLen: Long): List<CidrNode> {
+            val result = mutableListOf<CidrNode>()
+            for (node in roots) {
+                if (node.inside(exStart, exLen)) {
+                    continue
+                }
+                if (node.overlaps(exStart, exLen) && node.prefix < 32) {
+                    val halfLen = node.len / 2
+                    val left = CidrNode(node.start, node.prefix + 1)
+                    val right = CidrNode(node.start + halfLen, node.prefix + 1)
+                    result.addAll(excludeCidr(listOf(left, right), exStart, exLen))
+                } else {
+                    result.add(node)
+                }
+            }
+            return result
+        }
+
+        internal fun computeIpv4RoutesExcludingPrivate(): List<CidrNode> {
+            // Exclude RFC1918, APIPA link-local, multicast, and broadcast while preserving 10.10.10.10/31 for TUN & DNS
+            val privateExclusions = listOf(
+                ipToLong("10.0.0.0") to (1L shl 24),
+                ipToLong("169.254.0.0") to (1L shl 16),
+                ipToLong("172.16.0.0") to (1L shl 20),
+                ipToLong("192.168.0.0") to (1L shl 16),
+                ipToLong("224.0.0.0") to (1L shl 28),
+                ipToLong("255.255.255.255") to 1L
+            )
+            var tree = listOf(CidrNode(0L, 0))
+            for ((exStart, exLen) in privateExclusions) {
+                tree = excludeCidr(tree, exStart, exLen)
+            }
+            // Restore only 10.10.10.10/31 (covers TUN local IP 10.10.10.10 and TUN DNS 10.10.10.11)
+            return tree + CidrNode(ipToLong("10.10.10.10"), 31)
+        }
         const val ACTION_START = "com.ubour.vpn.START"
         const val ACTION_STOP = "com.ubour.vpn.STOP"
         const val ACTION_SWITCH_FASTEST_WARP = "com.ubour.vpn.SWITCH_FASTEST_WARP"

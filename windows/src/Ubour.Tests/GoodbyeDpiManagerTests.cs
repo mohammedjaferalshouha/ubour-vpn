@@ -74,6 +74,10 @@ public class GoodbyeDpiManagerTests
         Assert.Contains("Wait-Process -Id 1234", script);
         Assert.Contains("sing-box.exe", script);
         Assert.DoesNotContain("WinDivert", script);
+        Assert.Contains("proxy.json", script);
+        Assert.Contains("dns.json", script);
+        Assert.Contains("InternetSetOption", script);
+        Assert.Contains("ipconfig.exe /flushdns", script);
     }
 
     [Theory]

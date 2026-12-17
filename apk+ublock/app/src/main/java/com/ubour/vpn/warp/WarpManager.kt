@@ -2,7 +2,7 @@ package com.ubour.vpn.warp
 
 import android.content.Context
 import android.util.Base64
-import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import com.ubour.vpn.core.SingboxManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -643,7 +643,7 @@ object WarpManager {
                 .putLong(KEY_LAST_SCAN_TIME, now)
                 .apply()
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to cache scan results: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Failed to cache scan results: ${e.message}")
         }
     }
 
@@ -674,7 +674,7 @@ object WarpManager {
                 if (colo.isNotBlank()) target.coloCode = colo
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to load cached scan results: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Failed to load cached scan results: ${e.message}")
         }
     }
 
@@ -789,7 +789,7 @@ object WarpManager {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Background full scan error: ${e.message}")
+                DiagnosticLogManager.w(TAG, "Background full scan error: ${e.message}")
             } finally {
                 synchronized(stateLock) {
                     managedEndpoints.forEach {
@@ -954,7 +954,7 @@ object WarpManager {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Single endpoint test error on $targetKey: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Single endpoint test error on $targetKey: ${e.message}")
             synchronized(stateLock) {
                 val item = managedEndpoints.firstOrNull { it.key == targetKey }
                 if (item != null) {
@@ -1009,7 +1009,7 @@ object WarpManager {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Single speed test error on $targetKey: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Single speed test error on $targetKey: ${e.message}")
             synchronized(stateLock) {
                 val item = managedEndpoints.firstOrNull { it.key == targetKey }
                 if (item != null) {
@@ -1483,7 +1483,7 @@ object WarpManager {
         var fallbackCandidate: WarpProbeResult? = null
         if (preferQuickFirst) {
             val firstEp = candidates.first()
-            Log.i(TAG, "Quick-checking preferred WARP endpoint: ${firstEp.first}:${firstEp.second}")
+            DiagnosticLogManager.i(TAG, "Quick-checking preferred WARP endpoint: ${firstEp.first}:${firstEp.second}")
             val quickRes = probeEndpointBatch(context, baseConfig, listOf(firstEp), timeoutMs = 1500L, shouldCancel = shouldCancel).firstOrNull()
             if (quickRes?.working == true) {
                 recordProbeBatchResults(context, listOf(quickRes))
@@ -1499,7 +1499,7 @@ object WarpManager {
         for ((bIdx, batch) in batches.withIndex()) {
             if (shouldCancel()) return@withContext null
             val effectiveBatchTimeout = if (bIdx == 0) minOf(timeoutMs, 1500L) else timeoutMs
-            Log.i(TAG, "Probing diverse WARP sample batch ${bIdx + 1}/${batches.size} (${batch.size} endpoints, timeout=${effectiveBatchTimeout}ms)")
+            DiagnosticLogManager.i(TAG, "Probing diverse WARP sample batch ${bIdx + 1}/${batches.size} (${batch.size} endpoints, timeout=${effectiveBatchTimeout}ms)")
             val results = probeEndpointBatch(
                 context = context,
                 baseConfig = baseConfig,
@@ -1517,7 +1517,7 @@ object WarpManager {
             }
             val best = workingInBatch.minByOrNull { it.latencyMs }
             if (best != null) {
-                Log.i(TAG, "Selected fastest WARP endpoint from full batch scan (${workingInBatch.size} working): ${best.host}:${best.port} (${best.latencyMs}ms, loc=${best.locationArabic})")
+                DiagnosticLogManager.i(TAG, "Selected fastest WARP endpoint from full batch scan (${workingInBatch.size} working): ${best.host}:${best.port} (${best.latencyMs}ms, loc=${best.locationArabic})")
                 return@withContext best
             }
         }
@@ -1693,7 +1693,7 @@ object WarpManager {
                     }
                 } catch (e: Exception) {
                     if (totalBytes == 0L) {
-                        Log.w(TAG, "Speed stream interrupted on $host:$port -> ${e.message}")
+                        DiagnosticLogManager.w(TAG, "Speed stream interrupted on $host:$port -> ${e.message}")
                     }
                 } finally {
                     activeSpeedHttpCall = null
@@ -1723,7 +1723,7 @@ object WarpManager {
                     coloCode = colo
                 )
             } catch (e: Exception) {
-                Log.w(TAG, "Speed test error on $host:$port -> ${e.message}")
+                DiagnosticLogManager.w(TAG, "Speed test error on $host:$port -> ${e.message}")
                 WarpProbeResult(host, port, working = false)
             } finally {
                 interactiveProbeActive.set(false)
@@ -1871,7 +1871,7 @@ object WarpManager {
 
         // Generate keypair
         val (privKey, pubKey) = generateWireguardKeyPair(context)
-        Log.i(TAG, "Generated keypair, registering with Cloudflare WARP API...")
+        DiagnosticLogManager.i(TAG, "Generated keypair, registering with Cloudflare WARP API...")
 
         try {
             val regUrl = "https://api.cloudflareclient.com/v0a2158/reg"
@@ -1932,7 +1932,7 @@ object WarpManager {
                         .putString(KEY_RESERVED, reservedStr)
                         .apply()
 
-                    Log.i(TAG, "Cloudflare WARP registered successfully: $v4Cidr with reserved=$reservedBytes")
+                    DiagnosticLogManager.i(TAG, "Cloudflare WARP registered successfully: $v4Cidr with reserved=$reservedBytes")
                     return@withContext WarpConfig(
                         privateKey = privKey,
                         publicKey = pubKey,
@@ -1944,11 +1944,11 @@ object WarpManager {
                         reserved = reservedBytes
                     )
                 } else {
-                    Log.e(TAG, "Registration HTTP failed: code=${response.code}")
+                    DiagnosticLogManager.e(TAG, "Registration HTTP failed: code=${response.code}")
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Registration failed: ${e.message}")
+            DiagnosticLogManager.e(TAG, "Registration failed: ${e.message}")
         }
 
         throw IllegalStateException("Failed to register with Cloudflare WARP API")
@@ -1967,9 +1967,9 @@ object WarpManager {
                 .patch(jsonBody.toString().toRequestBody("application/json".toMediaType()))
                 .build()
             httpClient.newCall(request).execute().close()
-            Log.i(TAG, "Successfully enabled warp_enabled=true on Cloudflare API")
+            DiagnosticLogManager.i(TAG, "Successfully enabled warp_enabled=true on Cloudflare API")
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to patch warp_enabled: ${e.message}")
+            DiagnosticLogManager.w(TAG, "Failed to patch warp_enabled: ${e.message}")
         }
     }
 
@@ -2011,7 +2011,7 @@ object WarpManager {
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "sing-box wg-keypair fallback to Curve25519KeyGen: ${e.message}")
+            DiagnosticLogManager.w(TAG, "sing-box wg-keypair fallback to Curve25519KeyGen: ${e.message}")
         }
         return try {
             val random = java.security.SecureRandom()
@@ -2023,7 +2023,7 @@ object WarpManager {
             val pubB64 = Base64.encodeToString(pub, Base64.NO_WRAP)
             Pair(privB64, pubB64)
         } catch (e: Exception) {
-            Log.e(TAG, "Error generating keypair: ${e.message}", e)
+            DiagnosticLogManager.e(TAG, "Error generating keypair: ${e.message}", e)
             throw e
         }
     }

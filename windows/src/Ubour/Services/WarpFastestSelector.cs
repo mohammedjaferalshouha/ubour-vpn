@@ -187,4 +187,41 @@ public static class WarpFastestSelector
             CurrentMeasured = currentMeasured
         };
     }
+
+    /// <summary>
+    /// Applies a cooldown guard before switching live responsive sessions to prevent path flapping.
+    /// When the current tunnel is unresponsive, switches immediately without waiting for cooldown.
+    /// </summary>
+    public static WarpSwitchDecision EvaluateSwitchWithCooldown(
+        WarpPathCandidate? currentMeasured,
+        IEnumerable<WarpPathCandidate>? candidates,
+        DateTime lastSwitchUtc,
+        TimeSpan cooldown,
+        DateTime? nowUtc = null)
+    {
+        var decision = EvaluateSwitch(currentMeasured, candidates);
+        if (decision.Action != WarpSwitchAction.SwitchToTarget)
+        {
+            return decision;
+        }
+
+        bool currentResponsive = currentMeasured != null && currentMeasured.LatencyMs > 0;
+        if (!currentResponsive || lastSwitchUtc == DateTime.MinValue)
+        {
+            return decision;
+        }
+
+        DateTime now = nowUtc ?? DateTime.UtcNow;
+        if (now - lastSwitchUtc < cooldown)
+        {
+            return new WarpSwitchDecision
+            {
+                Action = WarpSwitchAction.AlreadyFastest,
+                Target = currentMeasured,
+                CurrentMeasured = currentMeasured
+            };
+        }
+
+        return decision;
+    }
 }

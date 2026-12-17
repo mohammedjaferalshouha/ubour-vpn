@@ -247,4 +247,37 @@ public class WarpFastestSelectorTests
         Assert.Equal(WarpSwitchAction.AlreadyFastest, decision.Action);
         Assert.Equal("162.159.195.1", decision.Target!.Host);
     }
+
+    [Fact]
+    public void EvaluateSwitchWithCooldown_SuppressesSwitchDuringCooldownWhenCurrentIsResponsive()
+    {
+        var current = new WarpPathCandidate
+        {
+            IsMasque = false,
+            Host = "162.159.195.1",
+            Port = 4500,
+            LatencyMs = 300,
+            DownloadMbps = 5.0
+        };
+        var faster = new WarpPathCandidate
+        {
+            IsMasque = false,
+            Host = "188.114.97.1",
+            Port = 1701,
+            LatencyMs = 40,
+            DownloadMbps = 40.0
+        };
+
+        var now = new System.DateTime(2026, 12, 16, 20, 0, 10, System.DateTimeKind.Utc);
+        var lastSwitch = now.AddSeconds(-8);
+
+        var suppressed = WarpFastestSelector.EvaluateSwitchWithCooldown(current, new[] { faster }, lastSwitch, System.TimeSpan.FromSeconds(20), now);
+        Assert.Equal(WarpSwitchAction.AlreadyFastest, suppressed.Action);
+
+        var allowed = WarpFastestSelector.EvaluateSwitchWithCooldown(current, new[] { faster }, now.AddSeconds(-25), System.TimeSpan.FromSeconds(20), now);
+        Assert.Equal(WarpSwitchAction.SwitchToTarget, allowed.Action);
+
+        var unresponsiveAllowed = WarpFastestSelector.EvaluateSwitchWithCooldown(null, new[] { faster }, lastSwitch, System.TimeSpan.FromSeconds(20), now);
+        Assert.Equal(WarpSwitchAction.SwitchToTarget, unresponsiveAllowed.Action);
+    }
 }

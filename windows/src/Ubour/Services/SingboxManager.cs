@@ -5,7 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -28,28 +30,87 @@ public class SingboxManager : IDisposable
     private Process? _process;
     private string? _currentConfigFile;
     private volatile bool _tunStarted;
+    private volatile bool _isStopping;
+    private volatile bool _isLeakGuardActive;
+    private volatile int _clashApiPort;
     private volatile string? _warpStartupError;
     public bool IsRunning => _process != null && !_process.HasExited;
     public Process? OwnedProcess => _process;
     public bool HasTunStarted => _tunStarted;
+    public bool IsLeakGuardActive => _isLeakGuardActive;
+    public int ClashApiPort => _clashApiPort;
     public string? WarpStartupError => _warpStartupError;
 
     public bool StartWarp(string baseDir, WarpConfig warp, bool enableAdBlock = true)
     {
         Stop();
         _tunStarted = false;
+        _isLeakGuardActive = false;
         _warpStartupError = null;
-        string configPath = GenerateWarpConfig(warp, enableAdBlock, baseDir);
-        return StartProcess(baseDir, configPath);
+        int clashPort = GetFreeLocalTcpPort();
+        string configPath = GenerateWarpConfigInternal(warp, enableAdBlock, baseDir, clashPort);
+        if (StartProcess(baseDir, configPath))
+        {
+            _clashApiPort = clashPort;
+            return true;
+        }
+        return false;
     }
 
     public bool StartWarpViaSocks(string baseDir, int upstreamSocksPort, string endpointHost = "162.159.198.2", bool enableAdBlock = true)
     {
         Stop();
         _tunStarted = false;
+        _isLeakGuardActive = false;
         _warpStartupError = null;
-        string configPath = GenerateWarpMasqueConfig(upstreamSocksPort, endpointHost, enableAdBlock, baseDir);
-        return StartProcess(baseDir, configPath);
+        int clashPort = GetFreeLocalTcpPort();
+        string configPath = GenerateWarpMasqueConfigInternal(upstreamSocksPort, endpointHost, enableAdBlock, baseDir, clashPort);
+        if (StartProcess(baseDir, configPath))
+        {
+            _clashApiPort = clashPort;
+            return true;
+        }
+        return false;
+    }
+
+    public bool StartWarpLeakGuard(string baseDir)
+    {
+        Stop();
+        _tunStarted = false;
+        _isLeakGuardActive = true;
+        _clashApiPort = 0;
+        _warpStartupError = null;
+        string configPath = GenerateWarpLeakGuardConfig(baseDir);
+        bool started = StartProcess(baseDir, configPath);
+        if (!started)
+        {
+            _isLeakGuardActive = false;
+        }
+        return started;
+    }
+
+    public async Task<bool> SetWarpLeakGuardBlockedAsync(bool blocked, int timeoutMs = 1500)
+    {
+        int apiPort = _clashApiPort;
+        if (!IsRunning || apiPort <= 0) return false;
+
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
+            string targetOutbound = blocked ? "warp-block" : "warp-ep";
+            using var content = new StringContent(
+                JsonSerializer.Serialize(new { name = targetOutbound }),
+                Encoding.UTF8,
+                "application/json");
+            using var resp = await http.PutAsync($"http://127.0.0.1:{apiPort}/proxies/warp-out", content).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                _isLeakGuardActive = blocked;
+                return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     public async Task<WarpConnectivityResult> VerifyWarpMasqueChainAsync(
@@ -173,18 +234,21 @@ public class SingboxManager : IDisposable
 
     public bool VerifyRunning(int port = 2080, int timeoutMs = 2500)
     {
-        if (_process == null || _process.HasExited) return false;
-        try
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
         {
-            using var client = new TcpClient();
-            var task = client.ConnectAsync(IPAddress.Loopback, port);
-            if (!task.Wait(timeoutMs)) return false;
-            return client.Connected;
+            if (_process == null || _process.HasExited) return false;
+            try
+            {
+                if (IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(ep => ep.Port == port))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            Thread.Sleep(50);
         }
-        catch
-        {
-            return false;
-        }
+        return false;
     }
 
     public bool VerifyTunRunning(int timeoutMs = 5000)
@@ -328,7 +392,7 @@ public class SingboxManager : IDisposable
                 return new WarpConnectivityResult
                 {
                     Success = false,
-                    ErrorMessage = "WARP WireGuard handshake did not complete or no traffic passed through the tunnel."
+                    ErrorMessage = "WARP tunnel handshake did not complete or no traffic passed through the tunnel."
                 };
             }
 
@@ -439,9 +503,12 @@ public class SingboxManager : IDisposable
     }
 
     private string GenerateWarpConfig(WarpConfig warp, bool enableAdBlock, string? baseDir = null)
+        => GenerateWarpConfigInternal(warp, enableAdBlock, baseDir, _clashApiPort);
+
+    private string GenerateWarpConfigInternal(WarpConfig warp, bool enableAdBlock, string? baseDir, int clashApiPort)
     {
         string configFile = Path.Combine(ResolveWritableConfigDir(baseDir), "singbox_warp.json");
-        var configObj = BuildWarpConfigObject(warp, enableAdBlock, includeTun: true, mixedPort: 2080);
+        var configObj = BuildWarpConfigObject(warp, enableAdBlock, includeTun: true, mixedPort: 2080, clashApiPort: clashApiPort);
 
         File.WriteAllText(configFile, JsonSerializer.Serialize(configObj, new JsonSerializerOptions { WriteIndented = true }));
         _currentConfigFile = configFile;
@@ -449,10 +516,22 @@ public class SingboxManager : IDisposable
     }
 
     private string GenerateWarpMasqueConfig(int upstreamSocksPort, string endpointHost, bool enableAdBlock, string? baseDir = null)
+        => GenerateWarpMasqueConfigInternal(upstreamSocksPort, endpointHost, enableAdBlock, baseDir, _clashApiPort);
+
+    private string GenerateWarpMasqueConfigInternal(int upstreamSocksPort, string endpointHost, bool enableAdBlock, string? baseDir, int clashApiPort)
     {
         string configFile = Path.Combine(ResolveWritableConfigDir(baseDir), "singbox_warp_masque.json");
-        var configObj = BuildWarpMasqueConfigObject(upstreamSocksPort, endpointHost, enableAdBlock, includeTun: true, mixedPort: 2080);
+        var configObj = BuildWarpMasqueConfigObject(upstreamSocksPort, endpointHost, enableAdBlock, includeTun: true, mixedPort: 2080, clashApiPort: clashApiPort);
 
+        File.WriteAllText(configFile, JsonSerializer.Serialize(configObj, new JsonSerializerOptions { WriteIndented = true }));
+        _currentConfigFile = configFile;
+        return configFile;
+    }
+
+    private string GenerateWarpLeakGuardConfig(string? baseDir = null)
+    {
+        string configFile = Path.Combine(ResolveWritableConfigDir(baseDir), "singbox_leak_guard.json");
+        var configObj = BuildWarpLeakGuardConfigObject(mixedPort: 2080);
         File.WriteAllText(configFile, JsonSerializer.Serialize(configObj, new JsonSerializerOptions { WriteIndented = true }));
         _currentConfigFile = configFile;
         return configFile;
@@ -500,24 +579,151 @@ public class SingboxManager : IDisposable
         return configFile;
     }
 
-    private static object BuildWarpMasqueConfigObject(int upstreamSocksPort, string endpointHost, bool enableAdBlock, bool includeTun, int mixedPort)
+    private static object BuildWarpTunInbound(bool hasIpv6, string? endpointHost = null, bool includeCandidateIps = true)
     {
-        var dnsObj = BuildDnsConfig(enableAdBlock, "warp-ep", "1.1.1.1", endpointHost, useTcpRemoteDns: true);
-        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", endpointHost, endpointPort: 0, isMasqueSocks: true, includeTun: includeTun);
+        string[] addresses = hasIpv6
+            ? new string[] { "172.19.0.1/30", "fdfe:dcba:9876::1/126" }
+            : new string[] { "172.19.0.1/30" };
+
+        var excludes = new List<string>
+        {
+            "10.0.0.0/8",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "127.0.0.0/8",
+            "224.0.0.0/4",
+            "fc00::/7",
+            "fe80::/10",
+            "162.159.198.0/24",
+            "162.159.199.0/24"
+        };
+
+        if (includeCandidateIps)
+        {
+            foreach (string ip in WarpManager.CandidateIps)
+            {
+                string cidr = $"{ip}/32";
+                if (!excludes.Contains(cidr, StringComparer.OrdinalIgnoreCase))
+                {
+                    excludes.Add(cidr);
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(endpointHost) && IPAddress.TryParse(endpointHost, out var parsedEp))
+        {
+            string cidr = parsedEp.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"{parsedEp}/128"
+                : $"{parsedEp}/32";
+            if (!excludes.Contains(cidr, StringComparer.OrdinalIgnoreCase))
+            {
+                excludes.Add(cidr);
+            }
+        }
+
+        return new
+        {
+            type = "tun",
+            tag = "tun-in",
+            interface_name = "Ubour-tun",
+            address = addresses,
+            mtu = 1280,
+            auto_route = true,
+            strict_route = false,
+            stack = "system",
+            route_exclude_address = excludes.ToArray()
+        };
+    }
+
+    private static object BuildWarpLeakGuardConfigObject(int mixedPort)
+    {
+        bool hasIpv6 = IsIpv6Supported();
+        var inboundsList = new object[]
+        {
+            BuildWarpTunInbound(hasIpv6, includeCandidateIps: true),
+            new
+            {
+                type = "mixed",
+                tag = "mixed-in",
+                listen = "127.0.0.1",
+                listen_port = mixedPort
+            }
+        };
+
+        return new
+        {
+            log = new { level = "info" },
+            dns = new
+            {
+                servers = new object[]
+                {
+                    new
+                    {
+                        tag = "dns-direct",
+                        type = "udp",
+                        server = "1.1.1.1",
+                        server_port = 53
+                    }
+                },
+                final = "dns-direct",
+                strategy = hasIpv6 ? "prefer_ipv4" : "ipv4_only"
+            },
+            inbounds = inboundsList,
+            outbounds = new object[]
+            {
+                new
+                {
+                    type = "direct",
+                    tag = "direct",
+                    domain_resolver = "dns-direct"
+                }
+            },
+            route = new
+            {
+                rules = new object[]
+                {
+                    new
+                    {
+                        port = new int[] { 53 },
+                        action = "hijack-dns"
+                    },
+                    new
+                    {
+                        ip_is_private = true,
+                        action = "route",
+                        outbound = "direct"
+                    },
+                    new
+                    {
+                        process_name = new string[] { "Ubour.exe", "usque.exe", "sing-box.exe" },
+                        action = "route",
+                        outbound = "direct"
+                    },
+                    new
+                    {
+                        inbound = new string[] { "tun-in", "mixed-in" },
+                        action = "reject"
+                    }
+                },
+                auto_detect_interface = true,
+                default_domain_resolver = "dns-direct"
+            }
+        };
+    }
+
+    private static object BuildWarpMasqueConfigObject(int upstreamSocksPort, string endpointHost, bool enableAdBlock, bool includeTun, int mixedPort, int clashApiPort = 0)
+    {
+        bool hasIpv6 = IsIpv6Supported();
+        bool useSelector = includeTun && clashApiPort > 0;
+        string activeOutbound = useSelector ? "warp-out" : "warp-ep";
+
+        var dnsObj = BuildDnsConfig(enableAdBlock, activeOutbound, "1.1.1.1", endpointHost, useTcpRemoteDns: true, isWarpTunnel: true, hasIpv6: hasIpv6);
+        var routeRules = BuildRouteRules(enableAdBlock, activeOutbound, endpointHost, endpointPort: 0, isMasqueSocks: true, includeTun: includeTun, isWarpTunnel: true);
 
         var inboundsList = new List<object>();
         if (includeTun)
         {
-            inboundsList.Add(new
-            {
-                type = "tun",
-                tag = "tun-in",
-                interface_name = "Ubour-tun",
-                address = new string[] { "172.19.0.1/30" },
-                auto_route = true,
-                strict_route = false,
-                stack = "system"
-            });
+            inboundsList.Add(BuildWarpTunInbound(hasIpv6, endpointHost, includeCandidateIps: true));
         }
 
         inboundsList.Add(new
@@ -528,42 +734,73 @@ public class SingboxManager : IDisposable
             listen_port = mixedPort
         });
 
-        return new
+        var outboundsList = new List<object>();
+        if (useSelector)
         {
-            log = new { level = "info" },
-            dns = dnsObj,
-            inbounds = inboundsList.ToArray(),
-            outbounds = new object[]
+            outboundsList.Add(new
             {
-                new
-                {
-                    type = "socks",
-                    tag = "warp-ep",
-                    server = "127.0.0.1",
-                    server_port = upstreamSocksPort
-                },
-                new
-                {
-                    type = "direct",
-                    tag = "direct",
-                    domain_resolver = "dns-direct"
-                }
-            },
-            route = new
+                type = "selector",
+                tag = "warp-out",
+                outbounds = new string[] { "warp-ep", "warp-block" },
+                @default = "warp-ep"
+            });
+            outboundsList.Add(new
+            {
+                type = "block",
+                tag = "warp-block"
+            });
+        }
+        outboundsList.Add(new
+        {
+            type = "socks",
+            tag = "warp-ep",
+            server = "127.0.0.1",
+            server_port = upstreamSocksPort
+        });
+        outboundsList.Add(new
+        {
+            type = "direct",
+            tag = "direct",
+            domain_resolver = "dns-direct"
+        });
+
+        var config = new Dictionary<string, object>
+        {
+            ["log"] = new { level = "info" },
+            ["dns"] = dnsObj,
+            ["inbounds"] = inboundsList.ToArray(),
+            ["outbounds"] = outboundsList.ToArray(),
+            ["route"] = new
             {
                 rules = routeRules,
                 auto_detect_interface = true,
                 default_domain_resolver = "dns-direct"
             }
         };
+
+        if (useSelector)
+        {
+            config["experimental"] = new
+            {
+                clash_api = new
+                {
+                    external_controller = $"127.0.0.1:{clashApiPort}"
+                }
+            };
+        }
+
+        return config;
     }
 
-    private static object BuildWarpConfigObject(WarpConfig warp, bool enableAdBlock, bool includeTun, int mixedPort)
+    private static object BuildWarpConfigObject(WarpConfig warp, bool enableAdBlock, bool includeTun, int mixedPort, int clashApiPort = 0)
     {
-        var dnsObj = BuildDnsConfig(enableAdBlock, "warp-ep", "1.1.1.1", warp.EndpointHost);
-        var routeRules = BuildRouteRules(enableAdBlock, "warp-ep", warp.EndpointHost, warp.EndpointPort, isMasqueSocks: false, includeTun: includeTun);
-
         bool hasIpv6 = IsIpv6Supported();
+        bool useSelector = includeTun && clashApiPort > 0;
+        string activeOutbound = useSelector ? "warp-out" : "warp-ep";
+
+        var dnsObj = BuildDnsConfig(enableAdBlock, activeOutbound, "1.1.1.1", warp.EndpointHost, useTcpRemoteDns: false, isWarpTunnel: true, hasIpv6: hasIpv6);
+        var routeRules = BuildRouteRules(enableAdBlock, activeOutbound, warp.EndpointHost, warp.EndpointPort, isMasqueSocks: false, includeTun: includeTun, isWarpTunnel: true);
+
         string[] addresses = hasIpv6 && !string.IsNullOrWhiteSpace(warp.LocalIpv6)
             ? new string[] { warp.LocalIpv4, warp.LocalIpv6 }
             : new string[] { warp.LocalIpv4 };
@@ -575,16 +812,7 @@ public class SingboxManager : IDisposable
         var inboundsList = new List<object>();
         if (includeTun)
         {
-            inboundsList.Add(new
-            {
-                type = "tun",
-                tag = "tun-in",
-                interface_name = "Ubour-tun",
-                address = new string[] { "172.19.0.1/30" },
-                auto_route = true,
-                strict_route = false,
-                stack = "system"
-            });
+            inboundsList.Add(BuildWarpTunInbound(hasIpv6, warp.EndpointHost, includeCandidateIps: true));
         }
 
         inboundsList.Add(new
@@ -595,11 +823,41 @@ public class SingboxManager : IDisposable
             listen_port = mixedPort
         });
 
-        return new
+        var outboundsList = new List<object>();
+        if (useSelector)
         {
-            log = new { level = "info" },
-            dns = dnsObj,
-            endpoints = new object[]
+            outboundsList.Add(new
+            {
+                type = "selector",
+                tag = "warp-out",
+                outbounds = new string[] { "warp-ep", "warp-block" },
+                @default = "warp-ep"
+            });
+            outboundsList.Add(new
+            {
+                type = "block",
+                tag = "warp-block"
+            });
+        }
+        outboundsList.Add(new
+        {
+            type = "direct",
+            tag = "direct-warp",
+            udp_fragment = true,
+            domain_resolver = "dns-direct"
+        });
+        outboundsList.Add(new
+        {
+            type = "direct",
+            tag = "direct",
+            domain_resolver = "dns-direct"
+        });
+
+        var config = new Dictionary<string, object>
+        {
+            ["log"] = new { level = "info" },
+            ["dns"] = dnsObj,
+            ["endpoints"] = new object[]
             {
                 new
                 {
@@ -619,35 +877,34 @@ public class SingboxManager : IDisposable
                             port = warp.EndpointPort,
                             public_key = warp.PeerPublicKey,
                             allowed_ips = allowedIps,
+                            persistent_keepalive_interval = 25,
                             reserved = new int[] { warp.Reserved[0], warp.Reserved[1], warp.Reserved[2] }
                         }
                     }
                 }
             },
-            inbounds = inboundsList.ToArray(),
-            outbounds = new object[]
-            {
-                new
-                {
-                    type = "direct",
-                    tag = "direct-warp",
-                    udp_fragment = true,
-                    domain_resolver = "dns-direct"
-                },
-                new
-                {
-                    type = "direct",
-                    tag = "direct",
-                    domain_resolver = "dns-direct"
-                }
-            },
-            route = new
+            ["inbounds"] = inboundsList.ToArray(),
+            ["outbounds"] = outboundsList.ToArray(),
+            ["route"] = new
             {
                 rules = routeRules,
                 auto_detect_interface = true,
                 default_domain_resolver = "dns-direct"
             }
         };
+
+        if (useSelector)
+        {
+            config["experimental"] = new
+            {
+                clash_api = new
+                {
+                    external_controller = $"127.0.0.1:{clashApiPort}"
+                }
+            };
+        }
+
+        return config;
     }
 
     private string GenerateAdBlockOnlyConfig()
@@ -817,12 +1074,14 @@ public class SingboxManager : IDisposable
         }
     }
 
-    private static object BuildDnsConfig(bool enableAdBlock = true, string mainOutbound = "direct", string upstreamDns = "1.1.1.1", string? bypassDomain = null, bool useTcpRemoteDns = false)
+    private static object BuildDnsConfig(bool enableAdBlock = true, string mainOutbound = "direct", string upstreamDns = "1.1.1.1", string? bypassDomain = null, bool useTcpRemoteDns = false, bool isWarpTunnel = false, bool hasIpv6 = false)
     {
         bool needsDirectResolver = mainOutbound != "direct";
         bool hasHostnameBypass = needsDirectResolver &&
                                  !string.IsNullOrWhiteSpace(bypassDomain) &&
                                  !IPAddress.TryParse(bypassDomain, out _);
+
+        string? dnsStrategy = isWarpTunnel ? (hasIpv6 ? "prefer_ipv4" : "ipv4_only") : null;
 
         if (enableAdBlock)
         {
@@ -848,39 +1107,38 @@ public class SingboxManager : IDisposable
                 });
             }
 
+            var result = new Dictionary<string, object>
+            {
+                ["servers"] = servers.ToArray(),
+                ["final"] = "dns-filter"
+            };
             if (hasHostnameBypass)
             {
-                return new
+                result["rules"] = new object[]
                 {
-                    servers = servers.ToArray(),
-                    rules = new object[]
+                    new
                     {
-                        new
-                        {
-                            domain = new string[] { bypassDomain! },
-                            action = "route",
-                            server = "dns-direct"
-                        }
-                    },
-                    final = "dns-filter"
+                        domain = new string[] { bypassDomain! },
+                        action = "route",
+                        server = "dns-direct"
+                    }
                 };
             }
-
-            return new
-            {
-                servers = servers.ToArray(),
-                final = "dns-filter"
-            };
+            if (dnsStrategy != null) result["strategy"] = dnsStrategy;
+            return result;
         }
         else
         {
             var serverObj = new Dictionary<string, object>
             {
                 ["tag"] = "dns-remote",
-                ["type"] = useTcpRemoteDns ? "tcp" : "udp",
-                ["server"] = upstreamDns,
-                ["server_port"] = 53
+                ["type"] = useTcpRemoteDns ? (isWarpTunnel ? "https" : "tcp") : "udp",
+                ["server"] = upstreamDns
             };
+            if (!useTcpRemoteDns || !isWarpTunnel)
+            {
+                serverObj["server_port"] = 53;
+            }
             if (mainOutbound != "direct")
             {
                 serverObj["detour"] = mainOutbound;
@@ -898,35 +1156,60 @@ public class SingboxManager : IDisposable
                 });
             }
 
+            var result = new Dictionary<string, object>
+            {
+                ["servers"] = servers.ToArray(),
+                ["final"] = "dns-remote"
+            };
             if (hasHostnameBypass)
             {
-                return new
+                result["rules"] = new object[]
                 {
-                    servers = servers.ToArray(),
-                    rules = new object[]
+                    new
                     {
-                        new
-                        {
-                            domain = new string[] { bypassDomain! },
-                            action = "route",
-                            server = "dns-direct"
-                        }
-                    },
-                    final = "dns-remote"
+                        domain = new string[] { bypassDomain! },
+                        action = "route",
+                        server = "dns-direct"
+                    }
                 };
             }
-
-            return new
-            {
-                servers = servers.ToArray(),
-                final = "dns-remote"
-            };
+            if (dnsStrategy != null) result["strategy"] = dnsStrategy;
+            return result;
         }
     }
 
-    private static object[] BuildRouteRules(bool enableAdBlock, string mainOutbound, string? endpointHost = null, int endpointPort = 0, bool isMasqueSocks = false, bool includeTun = false)
+    private static object[] BuildRouteRules(bool enableAdBlock, string mainOutbound, string? endpointHost = null, int endpointPort = 0, bool isMasqueSocks = false, bool includeTun = false, bool isWarpTunnel = false)
     {
         var rules = new List<object>();
+
+        if (isWarpTunnel)
+        {
+            if (includeTun)
+            {
+                // Hijack DNS on TUN before private-IP bypass so 172.19.0.2:53 reaches sing-box DNS,
+                // while mixed-in (127.0.0.1:2080) leaves AdBlockEngine SOCKS5 upstream DNS un-hijacked.
+                rules.Add(new
+                {
+                    inbound = new string[] { "tun-in" },
+                    port = new int[] { 53 },
+                    action = "hijack-dns"
+                });
+            }
+            else
+            {
+                rules.Add(new
+                {
+                    port = new int[] { 53 },
+                    action = "hijack-dns"
+                });
+            }
+            rules.Add(new
+            {
+                ip_is_private = true,
+                action = "route",
+                outbound = "direct"
+            });
+        }
 
         if (isMasqueSocks || (includeTun && mainOutbound != "direct"))
         {
@@ -975,11 +1258,14 @@ public class SingboxManager : IDisposable
             });
         }
 
-        rules.Add(new
+        if (!isWarpTunnel)
         {
-            port = new int[] { 53 },
-            action = "hijack-dns"
-        });
+            rules.Add(new
+            {
+                port = new int[] { 53 },
+                action = "hijack-dns"
+            });
+        }
 
         if (enableAdBlock)
         {
@@ -1068,6 +1354,15 @@ public class SingboxManager : IDisposable
             });
         }
 
+        if (isWarpTunnel && !isMasqueSocks && includeTun)
+        {
+            rules.Add(new
+            {
+                inbound = new string[] { "warp-ep" },
+                action = "reject"
+            });
+        }
+
         if (mainOutbound != "direct")
         {
             rules.Add(new
@@ -1120,12 +1415,24 @@ public class SingboxManager : IDisposable
     {
         try
         {
-            _process = LaunchSingboxProcess(baseDir, configFile, HandleProcessLog);
+            _isStopping = false;
+            var proc = LaunchSingboxProcess(baseDir, configFile, HandleProcessLog);
+            _process = proc;
             AppLogger.Info($"[sing-box] Process started with config: {configFile}");
-            if (_process == null || _process.HasExited) return false;
+            if (proc == null || proc.HasExited) return false;
+
+            proc.Exited += (_, _) =>
+            {
+                if (!_isStopping && ReferenceEquals(_process, proc))
+                {
+                    int code = -1;
+                    try { code = proc.ExitCode; } catch { }
+                    AppLogger.Warn($"[sing-box] Process exited unexpectedly (code={code}).");
+                }
+            };
 
             Thread.Sleep(300);
-            return !_process.HasExited;
+            return !proc.HasExited;
         }
         catch
         {
@@ -1177,20 +1484,28 @@ public class SingboxManager : IDisposable
 
     public void Stop()
     {
+        _isStopping = true;
         try
         {
             ProxyManager.DisableProxy();
 
             if (_process != null)
             {
+                int? exitCode = null;
                 if (!_process.HasExited)
                 {
                     _process.Kill(true);
                     _process.WaitForExit(1000);
                 }
+                try { if (_process.HasExited) exitCode = _process.ExitCode; } catch { }
                 _process.Dispose();
                 _process = null;
+                AppLogger.Info($"[sing-box] Stopped{(exitCode.HasValue ? $" (exit={exitCode.Value})" : string.Empty)}.");
             }
+
+            _tunStarted = false;
+            _isLeakGuardActive = false;
+            _clashApiPort = 0;
 
             if (!string.IsNullOrEmpty(_currentConfigFile) && File.Exists(_currentConfigFile))
             {

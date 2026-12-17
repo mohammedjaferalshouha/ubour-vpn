@@ -1,7 +1,7 @@
 package com.ubour.vpn.adblock
 
 import android.content.Context
-import android.util.Log
+import com.ubour.vpn.core.DiagnosticLogManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,7 +68,7 @@ object FilterUpdateService {
                 tempFile.bufferedWriter().use { writer ->
                     for (url in FILTER_URLS) {
                         try {
-                            Log.i(TAG, "Fetching rules from: $url")
+                            DiagnosticLogManager.i(TAG, "Fetching rules from: $url")
                             val request = Request.Builder()
                                 .url(url)
                                 .header("User-Agent", "Ubour-AdBlock/2.0")
@@ -88,12 +88,12 @@ object FilterUpdateService {
                                             }
                                         }
                                         totalLoaded += count
-                                        Log.i(TAG, "Fetched $count rules from $url")
+                                        DiagnosticLogManager.i(TAG, "Fetched $count rules from $url")
                                     }
                                 }
                             }
                         } catch (e: Exception) {
-                            Log.w(TAG, "Failed to download from $url: ${e.message}")
+                            DiagnosticLogManager.w(TAG, "Failed to download from $url: ${e.message}")
                         }
                     }
                 }
@@ -101,7 +101,7 @@ object FilterUpdateService {
                 if (totalLoaded > 0) {
                     if (targetFile.exists()) targetFile.delete()
                     tempFile.renameTo(targetFile)
-                    Log.i(TAG, "Total combined rules written to cache: $totalLoaded")
+                    DiagnosticLogManager.i(TAG, "Total combined rules written to cache: $totalLoaded")
 
                     val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     prefs.edit()
@@ -121,7 +121,7 @@ object FilterUpdateService {
                     tempFile.delete()
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Error updating filters online", e)
+                DiagnosticLogManager.e(TAG, "Error updating filters online", e)
                 tempFile.delete()
             }
 
